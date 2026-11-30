@@ -522,30 +522,26 @@ cd "${WORK_DIR}"
 # involved will be installed with pip.
 
 # loadLSST.sh fails when set -u is on
-echo "Running: source /sdf/group/rubin/sw/w_latest/loadLSST.sh"
-set +u
-set +x
-source /sdf/group/rubin/sw/w_latest/loadLSST.sh
-set -x
-set -u
-
 PRENIGHT_VENV=$(mktemp -d "${PRENIGHT_VENV_ROOT}/prenight-${WORK_DATE}-XXXXXX")
-echo "Running: conda create --prefix "${PRENIGHT_VENV}" --yes python=3.14 --quiet"
-set +x
-conda create --prefix "${PRENIGHT_VENV}" --yes python=3.14 --quiet
-set -x
 ln -s "${PRENIGHT_VENV}" "${WORK_DIR}/venv"
 
-echo "Running: conda activate ${PRENIGHT_VENV}"
+# conda stuff can fail with "set -u", and is very noisy with "set +x"
 set +u
 set +x
+
+echo "Running: source /sdf/group/rubin/sw/w_latest/loadLSST.sh"
+source /sdf/group/rubin/sw/w_latest/loadLSST.sh
+
+echo "Running: conda create --prefix "${PRENIGHT_VENV}" --yes python=3.14 --quiet"
+conda create --prefix "${PRENIGHT_VENV}" --yes python=3.14 --quiet
+
+echo "Running: conda activate ${PRENIGHT_VENV}"
 conda activate "${PRENIGHT_VENV}"
 
-# proj not available from pip
-echo "Running: conda install proj --yes --quiet"
-conda install proj --yes --quiet
 set -x
 set -u
+
+
 
 # If not set in the constants block above, set
 # LSST_SURVEY_SIM_REFERENCE to the semantic

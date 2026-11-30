@@ -370,21 +370,14 @@ cd "${WORK_DIR}"
 # our path.
 
 # loadLSST.sh fails when set -u is on
-set +u
-source /sdf/group/rubin/sw/w_latest/loadLSST.sh
-set -u
-
 PRENIGHT_VENV=$(mktemp -d "${PRENIGHT_VENV_ROOT}/prenight-${WORK_DATE}-XXXXXX")
-conda create --prefix "${PRENIGHT_VENV}" --yes python=3.14 --quiet
 ln -s "${PRENIGHT_VENV}" "${WORK_DIR}/venv"
 
-echo "activating environment ${PRENIGHT_VENV}"
 set +u
+source /sdf/group/rubin/sw/w_latest/loadLSST.sh
+conda create --prefix "${PRENIGHT_VENV}" --yes python=3.14 --quiet
 conda activate "${PRENIGHT_VENV}"
 set -u
-
-# proj not available from pip
-conda install proj --yes --quiet
 
 # If not set in the constants block above, set
 # LSST_SURVEY_SIM_REFERENCE to the semantic
