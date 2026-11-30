@@ -540,14 +540,12 @@ echo "Running: conda activate ${PRENIGHT_VENV}"
 set +u
 set +x
 conda activate "${PRENIGHT_VENV}"
-set -x
-set -u
 
 # proj not available from pip
 echo "Running: conda install proj --yes --quiet"
-set +x
 conda install proj --yes --quiet
 set -x
+set -u
 
 # If not set in the constants block above, set
 # LSST_SURVEY_SIM_REFERENCE to the semantic
