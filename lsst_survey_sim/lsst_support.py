@@ -615,6 +615,7 @@ def setup_observatory_summit(
     seeing: float | str | None = None,
     add_clouds: bool = False,
     cloud_offset_year: int = 0,
+    cloud_db: str | None = None,
     too_server: SimTargetooServer | None = None,
     time_setup: Time | None = None,
     expected_wait_settle: float = EXPECTED_WAIT_SETTLE,
@@ -641,6 +642,9 @@ def setup_observatory_summit(
         If add_clouds is true, this will enable an offset from the
         default year.
         The 1997 El Nino year is an offset of 22.
+    cloud_db
+        If not None, this will be used as the cloud databse path.
+        If None, the standard cloud model database will be used.
     too_server
         A `SimTargetooServer` wrapping a list of TargetoO
         (target of opportunity) events.
@@ -693,6 +697,7 @@ def setup_observatory_summit(
         mjd_start=survey_info["survey_start"].mjd,
         cloud_data=cloud_data,
         cloud_offset_year=cloud_offset_year,
+        cloud_db=cloud_db,
         seeing_data=seeing_data,
         seeing_db=seeing_db,
         wind_data=None,
@@ -735,6 +740,7 @@ def setup_observatory_simulation(
     seeing: float | str | None = None,
     add_clouds: bool = False,
     cloud_offset_year: int = 0,
+    cloud_db: str | None = None,
     too_server: SimTargetooServer | None = None,
 ) -> ModelObservatory:
     """Configure a `summit-10` model observatory.
@@ -757,6 +763,9 @@ def setup_observatory_simulation(
         If add_clouds is true, this will enable an offset from the
         default year.
         The 1997 El Nino year is an offset of 22.
+    cloud_db
+        If not None, this will be used as the cloud databse path.
+        If None, the standard cloud model database will be used.
     too_server
         A `SimTargetooServer` wrapping a list of TargetoO
         (target of opportunity) events.
@@ -788,6 +797,7 @@ def setup_observatory_simulation(
         mjd=survey_info["survey_start"].mjd,
         mjd_start=survey_info["survey_start"].mjd,
         cloud_data=cloud_data,
+        cloud_db=cloud_db,
         cloud_offset_year=cloud_offset_year,
         seeing_data=seeing_data,
         seeing_db=seeing_db,
@@ -796,7 +806,7 @@ def setup_observatory_simulation(
         sim_to_o=too_server,
     )
     observatory.seeing_model = seeing_model
-    tma_performance = tma_movement(40)
+    tma_performance = tma_movement(20)
     observatory.setup_telescope(**tma_performance)
     observatory.setup_camera(band_changetime=140, readtime=3.07)
     return observatory
