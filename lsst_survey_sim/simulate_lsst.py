@@ -365,6 +365,7 @@ def parse_config_yaml(
 
 def fetch_previous_visits(
     day_obs: int,
+    min_day_obs: int = 20260629,
     tokenfile: str | None = None,
     site: str = "usdf",
     convert_to_opsim: bool = True,
@@ -377,6 +378,9 @@ def fetch_previous_visits(
     ----------
     day_obs
         Return visits with day_obs < `day_obs` (integer day_obs).
+    min_day_obs
+        The first day obs to query.
+        This should be set to the survey start for v5.3 configuration.
     tokenfile
         Path to the RSP tokenfile.
         See also `rubin_nights.connections.get_access_token`.
@@ -414,7 +418,8 @@ def fetch_previous_visits(
         f"select v.*, q.* from cdb_{instrument}.visit1 as v "
         f"left join cdb_{instrument}.visit1_quicklook as q "
         f"on v.visit_id = q.visit_id "
-        f"where v.img_type = 'science' and v.day_obs < {day_obs} "
+        f"where v.img_type = 'science' "
+        f"and v.day_obs >= {min_day_obs} and v.day_obs < {day_obs} "
     )
     if science_programs is None:
         science_programs = SCIENCE_PROGRAMS
@@ -734,6 +739,7 @@ def setup_observatory(
     add_downtime: bool = False,
     add_clouds: bool = False,
     cloud_offset_year: int = 0,
+    cloud_db: str | None = None,
     seeing: float | None = None,
     real_downtime: bool = False,
     downtime_start_day_obs: int | None = None,
@@ -765,7 +771,10 @@ def setup_observatory(
     cloud_offset_year
         If add_clouds is true, this will enable an offset from the
         default year.
-        The 1997 El Nino year is an offset of 22.
+        The 1997 El Nino year is an offset of 22, 1982 is an offset of 7.
+    cloud_db
+        If not None, this will be used as the cloud databse path.
+        If None, the standard cloud model database will be used.
     seeing
         Set the seeing to a single value (float) or use seeing distribution
         (if None).
@@ -848,6 +857,7 @@ def setup_observatory(
             seeing=seeing,
             add_clouds=add_clouds,
             cloud_offset_year=cloud_offset_year,
+            cloud_db=cloud_db,
             too_server=too_server,
         )
         LOGGER.info("Set up baseline observatory.")
@@ -858,6 +868,7 @@ def setup_observatory(
             seeing=seeing,
             add_clouds=add_clouds,
             cloud_offset_year=cloud_offset_year,
+            cloud_db=cloud_db,
             too_server=too_server,
             time_setup=rn_dayobs.day_obs_to_time(day_obs),
             efd_client=get_endpoints(tokenfile=tokenfile, site=site).get("efd", None),
