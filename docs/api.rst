@@ -16,6 +16,15 @@ API
     :members:
     :show-inheritance:
 
+.. automodule:: lsst_survey_sim.slew_scatter_fits
+    :imported-members:
+    :members:
+    :show-inheritance:
+
+.. automodule:: lsst_survey_sim.plot
+    :members:
+    :show-inheritance:
+
 
 .. toctree::
     :maxdepth: 2
