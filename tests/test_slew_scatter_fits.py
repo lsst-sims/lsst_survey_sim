@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from lsst_survey_sim.slew_scatter_fits import MOVE_TYPES, load_slew_scatter_model
+from lsst_survey_sim.slew_scatter_fits import MOVE_TYPES, SlewResidualModel, load_slew_scatter_model
 
 
 class TestSlewScatterFits(unittest.TestCase):
@@ -25,6 +25,49 @@ class TestSlewScatterFits(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(r)))
             lower = model.dome_min_residual if move_type == "dome" else model.min_residual
             self.assertTrue(np.all(r >= lower))
+
+    @staticmethod
+    def _night(day_obs: int | str, n: int = 20) -> pd.DataFrame:
+        return pd.DataFrame(
+            dict(
+                visit_id=np.arange(n) + 1,
+                day_obs=day_obs,
+                obs_start_mjd=61388.0 + np.arange(n) * 4e-4,
+                slew_model=np.full(n, 6.0),
+                slew_distance=np.full(n, 3.0),
+                band="r",
+                azimuth=180.0 + 3.0 * np.arange(n),
+                physical_rotator_angle=np.zeros(n),
+            )
+        )
+
+    def test_day_obs_types(self) -> None:
+        # String or float day_obs should match the fitted (integer) nights.
+        model = load_slew_scatter_model()
+        expected = model.sample(self._night(20261214), offset="fitted", seed=3)
+        for day_obs in ("20261214", 20261214.0):
+            gaps = model.sample(self._night(day_obs), offset="fitted", seed=3)  # type: ignore[arg-type]
+            np.testing.assert_allclose(gaps, expected)
+
+    def test_unknown_night_uses_mean(self) -> None:
+        model = load_slew_scatter_model()
+        visits = self._night(20270101)
+        with self.assertLogs("lsst_survey_sim.slew_scatter_fits", level="INFO") as logs:
+            gaps = model.sample(visits, offset="fitted", seed=4)
+        self.assertTrue(any("No fitted floor for nights 20270101" in m for m in logs.output))
+        mean_gaps = model.sample(visits, offset="mean", seed=4)
+        np.testing.assert_allclose(gaps, mean_gaps)
+
+    def test_min_day_obs(self) -> None:
+        model = SlewResidualModel(min_day_obs=20260601)
+        visits = pd.concat([self._night(20260520), self._night(20260715)], ignore_index=True)
+        visits["visit_id"] = np.arange(len(visits)) + 1
+        visits["visit_gap"] = visits.slew_model + 1.0
+        kept = model._drop_early_nights(model.classify(visits))
+        self.assertEqual(set(kept.night.unique()), {20260715})
+        self.assertEqual(
+            len(SlewResidualModel(min_day_obs=None)._drop_early_nights(model.classify(visits))), 40
+        )
 
     def test_sample_gaps(self) -> None:
         model = load_slew_scatter_model()
