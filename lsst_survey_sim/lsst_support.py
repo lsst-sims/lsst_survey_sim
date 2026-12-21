@@ -3,6 +3,8 @@ import sqlite3
 import warnings
 
 import astropy
+import lsst_survey_sim
+from lsst_survey_sim.slew_scatter_fits import load_slew_scatter_model
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
@@ -39,6 +41,7 @@ __all__ = [
     "setup_observatory_summit",
     "setup_observatory_simulation",
     "SlewScatter",
+    "SlewScatterSimple",
     "save_opsim",
 ]
 
@@ -813,6 +816,65 @@ def setup_observatory_simulation(
 
 
 class SlewScatter:
+    """Callable to return some scatter for the slew, using
+    the fits from `lsst_survey_sim.slew_scatter_fits.slew_scatter_model`.
+
+    """
+
+    def __init__(self, min_visit_gap: float = 3.07) -> None:
+        self.min_visit_gap = min_visit_gap
+        self.model = load_slew_scatter_model()
+        self.prev_obs = ObservationArray(n=0)
+
+    def __call__(self, obs: ObservationArray | None = None) -> float:
+        """Return a randomized offset for the visit overhead.
+
+        Parameters
+        ----------
+        obs
+            The observation to be acquired.
+
+        Returns
+        -------
+        offset : `float`
+            Random offset (seconds).
+        """
+        df = pd.DataFrame(np.concatenate([self.prev_obs, obs]))
+        # The slew model fit code uses different column names ..
+        df = df.rename(
+            {
+                "slewtime": "slew_model",
+                "slewdist": "slew_distance",
+                "mjd": "obs_start_mjd",
+                "alt": "altitude",
+                "az": "azimuth",
+                "rotSkyPos": "sky_rotation",
+                "rotTelPos": "physical_rotator_angle",
+            },
+            axis=1,
+        )
+        day_obs = pd.Series(
+            rn_dayobs.mjd_to_day_obs_array(df["obs_start_mjd"]), index=df.index, name="day_obs"
+        )
+        visit_id = pd.Series(np.arange(0, len(df)), index=df.index, name="visit_id")
+        df = pd.merge(df, pd.DataFrame([day_obs, visit_id]).T, left_index=True, right_index=True)
+
+        scattered_gap = self.model.sample(df, offset="fitted", what="gap")
+
+        # Save this observation for the next gap.
+        self.prev_obs = obs
+
+        # Pull out just the scatter
+        slew_scatter: float = scattered_gap.values[-1] - obs["slewtime"][0]
+
+        # Ensure the scatter hasn't reduced the visit gap below the minimum.
+        if slew_scatter + obs["slewtime"][0] < self.min_visit_gap:
+            slew_scatter = self.min_visit_gap - obs["slewtime"][0]
+
+        return slew_scatter
+
+
+class SlewScatterSimple:
     """Callable to return some scatter for the slew.
 
     Attempts to match the general scale of the scatter observed
@@ -842,7 +904,7 @@ class SlewScatter:
         self.rng = np.random.default_rng(seed)
         self.slew_scale = slew_scale
 
-    def __call__(self, obs=None) -> float:
+    def __call__(self, obs: ObservationArray | None = None) -> float:
         """Return a randomized offset for the visit overhead.
 
         Parameters
