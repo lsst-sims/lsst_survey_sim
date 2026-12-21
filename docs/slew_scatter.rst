@@ -42,9 +42,10 @@ For each visit,
 visit gap - slew model. It is computed from the data rather than fit by
 likelihood: the 10th percentile of the lowest well-populated cluster of
 gap - slew for that night (`estimate_floor`), using non-dome visits with slew
-model <= 30 s. In the packaged fit, nights before 20261205 have a mean
-floor of 0.61 s (spread 0.37 s); nights from 20261205 have a mean floor of
--0.42 s (spread 0.14 s).
+model <= 30 s. In the packaged fit, nights before 20261207 have a mean
+floor of 0.56 s (spread 0.40 s); nights from 20261207 have a mean floor of
+-0.49 s (spread 0.02 s). (20261205 and 20261206 are in between, at
+-0.12 s.)
 
 **Scatter.** A mixture of peaks, fit separately for each move type. Each peak
 is an exponentially-modified Gaussian (a Gaussian plus a one-sided
@@ -60,7 +61,8 @@ exponential tail), truncated below and renormalized.
      - Weights depend on
    * - ordinary
      - everything else
-     - -0.06, +0.64, +4.27
+     - per configuration; before 20261207: -0.02, +0.88, +4.4 (broad);
+       from 20261207: +0.07, +0.43, +4.3 (narrow)
      - log slew model time
    * - rotator
      - slew < 0.5 deg, rotator move > 1 deg
@@ -92,13 +94,21 @@ different peaks while describing the same distribution.
 Night configuration
 -------------------
 
-Each night has a configuration label, used only to group the night floors
-(their mean and spread for unseen nights, and the reference for the
-high-floor exclusion). Labels come from the ``config`` argument (a label, a
-mapping of night to label, or a function of the night), a ``config``
-column, or the default rule ``day_obs >= 20261205 -> "from_20261205"``
-else ``"before_20261205"``, because the floor dropped by ~1 s from
-20261205. A night with an unknown label uses all nights as its reference.
+Each night has a configuration label. It groups the night floors (their
+mean and spread for unseen nights, and the reference for the high-floor
+exclusion) and selects the ordinary-move fit. Labels come from the
+``config`` argument (a label, a mapping of night to label, or a function of
+the night), a ``config`` column, or the default rule
+``day_obs >= 20261207 -> "from_20261207"`` else ``"before_20261207"``.
+From 20261207 the floor is ~1 s lower and ordinary moves have more, and
+tighter, ~+5 s delays. Each configuration with at least 1,000 ordinary
+moves gets its own ordinary fit; a night with an unknown label uses the
+pooled ordinary fit and all nights as its floor reference.
+
+Ordinary moves before 20261207 have a broad +3 to +12 s hump (19% of
+moves at 6 s slews, rising to 30-57% for 10-100 s slews); from 20261207 the
+delays form a narrow peak at +4.3 s (width 0.22 s) holding 21-25% of
+moves, with very little beyond it.
 
 Fitting method
 ==============
@@ -113,7 +123,7 @@ Fitting method
   (L-BFGS-B, 6 random restarts). Every peak is truncated at -1 s (-6 s for
   dome moves), so the model never predicts scatter below that.
 * The number of peaks is chosen by BIC for rotator, dome and filter moves
-  and fixed at 3 for ordinary moves.
+  and fixed at 3 for ordinary moves (in each configuration).
 * Weights are a softmax linear in log slew time (ordinary), declination
   (rotator) or log azimuth change (dome). Peak locations are fixed.
 * Filter-pair shifts are the pair's median residual shrunk toward the
@@ -171,7 +181,7 @@ Looking night by night, the data fall into three periods:
   jumping: the scheduler not running at speed. All of these nights are
   excluded automatically by the high-floor rule. There is no change at the
   survey start (20260629): 0629 and 0630 behave like the rest of June.
-* **From 20260705.** Floors near 0.5 s (-0.4 s from 20261205) and a flat
+* **From 20260705.** Floors near 0.5 s (-0.49 s from 20261207) and a flat
   lower edge; the ordinary jump rate falls from ~27% in early July to
   under 10% by mid-July.
 
@@ -189,12 +199,15 @@ How the data support the fit
   observing mode) land at about +2, +5 or +10 s. Declination alone
   predicts which on held-out nights 80% of the time (63% by always guessing
   +5 s); rotator move size, altitude and hour angle do worse and add nothing
-  to it. At a given declination, nights before and after 20261205 behave
-  the same: the apparent change on 20261205 was the mix of fields observed
-  in this mode. Whether a near-equatorial move lands at +5 or +10 s is not
-  predictable. The night floors, in contrast, did drop by ~1 s from
-  20261205 for pointings at all declinations; the cause is not known.
-  Declination does not matter for ordinary or filter moves.
+  to it. At a given declination, nights before and after early December
+  behave the same: the apparent change was the mix of fields observed in
+  this mode. Whether a near-equatorial move lands at +5 or +10 s is not
+  predictable. Declination does not matter for ordinary or filter moves.
+* **A change on 20261207.** The night floor drops by ~1 s, for pointings
+  at all declinations, and the share of ordinary moves in the ~+5 s peak
+  rises from a median of 7% per night to 25% (p = 0.001 across nights).
+  The cause is not known. The peak share also varies a lot from night to
+  night (0-34% from 20261207, and it was already 14-18% on 20261129-1201).
 * **Dome-limited moves.** Above 30 deg of azimuth change the spread widens
   and its median rises with azimuth change (+0.9 s at 30-50 deg, +2.1 s at
   50-80 deg, +3.0 s above 80 deg). Dome crawl made the lower edge flat up
@@ -210,12 +223,12 @@ How the data support the fit
   time. Simulated and actual gaps for the same visit therefore scatter
   against each other; compare distributions, not individual visits.
 * **Simulations match.** The largest difference between simulated and
-  observed residual quantiles (5th-95th) is 0.25 s for ordinary moves,
-  0.21 s for near-equatorial and 1.1 s for southern rotator-only moves
-  (352 visits), 0.60 s for dome moves and 0.73 s for filter changes.
-  Except for ordinary moves (where night-to-night variation adds ~0.1 s),
-  these are within what sampling noise alone gives for the number of
-  visits.
+  observed residual quantiles (5th-95th) is 0.02 s for ordinary moves
+  before 20261207 and 0.33 s from 20261207 (pooling both periods gave 0.49
+  and 1.60 s), 0.21 s for near-equatorial and 1.1 s for southern
+  rotator-only moves (352 visits), 0.60 s for dome moves and 0.73 s for
+  filter changes. These are within what sampling noise alone gives for the
+  number of visits.
 
 Known limitations
 =================
@@ -223,9 +236,8 @@ Known limitations
 * The 99th percentiles of the simulated scatter run ~1-3 s high (most for
   dome moves).
 * Night-to-night variation of the ordinary jump rate (0-40% per night) is
-  not modeled.
+  not modeled, beyond the change on 20261207.
 * Excluded slow-scheduler nights are not modeled; their simulated gaps are
   too short and too narrow.
-* From 20261205 ordinary moves jump more often (26-28% against ~20%) and
-  form a tighter +4-6 s peak than the pooled ordinary fit; a separate
-  ordinary fit per configuration would help.
+* 20261205 and 20261206 have floors between the two configurations
+  (-0.12 s) and are grouped with the earlier nights.

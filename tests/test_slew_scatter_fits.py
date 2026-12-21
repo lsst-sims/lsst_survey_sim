@@ -78,6 +78,20 @@ class TestSlewScatterFits(unittest.TestCase):
         self.assertLess(np.median(south), 3.0)
         self.assertGreater(np.median(equator), 4.0)
 
+    def test_ordinary_by_config(self) -> None:
+        # From 20261207 ordinary moves have more ~+5 s delays.
+        model = load_slew_scatter_model()
+        n = 20000
+        slew = np.full(n, 6.0)
+        frac = {}
+        for cfg in ("before_20261207", "from_20261207"):
+            r = model.sample_scatter(slew, "ordinary", seed=6, config=cfg)
+            frac[cfg] = np.mean((r > 4.0) & (r < 6.5))
+        self.assertGreater(frac["from_20261207"], 1.5 * frac["before_20261207"])
+        # Unknown labels fall back to the pooled ordinary fit.
+        r = model.sample_scatter(slew[:10], "ordinary", seed=6, config="unknown")
+        self.assertEqual(r.shape, (10,))
+
     def test_sample_gaps(self) -> None:
         model = load_slew_scatter_model()
         n = 20
