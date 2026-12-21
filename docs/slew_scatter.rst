@@ -9,8 +9,9 @@ Slew scatter model
 `lsst_survey_sim.slew_scatter_fits` describes the scatter between the slew
 model and the observed visit gaps, so that simulated visit gaps reproduce
 what is seen at the summit. The packaged model was fit to visits from
-2026-06-29 to 2026-12-20, using a slew model with a 3 s TMA settle, dome
-crawl on, and the original dome maximum speed.
+2026-07-05 to 2026-12-20 (see :ref:`slew_scatter_data`), using a slew
+model with a 3 s TMA settle, dome crawl on, and the original dome maximum
+speed.
 
 .. code-block:: python
 
@@ -58,7 +59,7 @@ exponential tail), truncated below and renormalized.
      - Weights depend on
    * - ordinary
      - everything else
-     - -0.06, +0.64, +4.26
+     - -0.06, +0.64, +4.27
      - log slew model time
    * - rotator, 2 s polling
      - slew < 0.5 deg, rotator move > 1 deg
@@ -70,17 +71,19 @@ exponential tail), truncated below and renormalized.
      - fixed
    * - dome
      - azimuth change > 30 deg
-     - -0.5, +4.9, broad background
+     - -1.1 (narrow, 2.7 s tail), +2.3 (broad, sigma 3.5 s)
      - log azimuth change
    * - filter
      - band changed
-     - per-pair shift (+8.5 to +15.3, median +12.1) plus one broad shape
+     - per-pair shift (+8.5 to +15.3, median +12.0) plus one broad shape
      - fixed
 
-Move types are assigned in the order filter, dome, rotator, ordinary. The
-dome model's broad background (centered far below zero, truncated at -6 s)
-captures the occasional large-azimuth move that is several seconds faster
-than the slew model; its weight grows from <1% at 35 deg to ~35% at 150 deg.
+Move types are assigned in the order filter, dome, rotator, ordinary. For
+dome moves the narrow peak dominates at 30-40 deg of azimuth change (89% at
+35 deg) and the broad one above ~50 deg (>95%); a third, very small
+component (<5%) covers the far tail. With only ~250 dome moves these
+parameters are loosely constrained: refits on nearly the same data can give
+different peaks while describing the same distribution.
 
 Rotator configuration
 ---------------------
@@ -96,6 +99,7 @@ configuration; a new configuration needs a refit.
 Fitting method
 ==============
 
+* Nights before ``min_day_obs`` (default 20260601) are left out.
 * Visits with gap - slew outside -10 to +30 s are faults and are dropped.
 * Nights with fewer than 10 usable visits get floor 0 and are left out.
   Nights whose floor is more than 3 s above their configuration's median
@@ -114,8 +118,10 @@ Fitting method
 Distribution of slews
 =====================
 
-The packaged fit used 20,865 visits over 43 nights: 20,574 pass the cuts,
-48 fall below the truncation and 18,448 are used.
+The visit file has 39,840 visits over 73 nights (20260511-20261220). The
+17 nights before 20260601 (10,673 visits) are left out. Of the remaining
+29,167 visits, 28,765 pass the cuts, 136 fall below the truncation and
+18,779 are used, from 39 nights.
 
 .. list-table::
    :header-rows: 1
@@ -125,29 +131,51 @@ The packaged fit used 20,865 visits over 43 nights: 20,574 pass the cuts,
      - Visits
      - Typical slew
    * - ordinary
-     - 16,466
-     - mostly ~3 deg dithers with slew model 5-8 s (~13,000); 2,500 at
-       8-12 s; ~800 above 12 s
+     - 16,712
+     - mostly ~3 deg dithers with slew model 5-8 s (~13,300); ~2,600 at
+       8-12 s; ~600 above 12 s
    * - rotator
-     - 1,318
+     - 1,393
      - rotational dithers in ~3 deg steps with no telescope motion
-       (370 with 2 s polling, 948 with 5 s polling)
+       (370 with 2 s polling, 1,023 with 5 s polling)
    * - dome
-     - 243
+     - 245
      - azimuth changes of 30-180 deg, typically at high altitude
    * - filter
-     - 421
-     - slew model ~120 s
+     - 429
+     - slew model ~125 s
 
-Three nights (20260629, 20260630, 20261128) were excluded for high floors
-and one (20261204) for too few visits.
+Sixteen nights were excluded for high floors (all 15 nights from 20260603
+to 20260630, and 20261128) and one (20261204) for too few visits.
+
+.. _slew_scatter_data:
+
+Data selection
+--------------
+
+Looking night by night, the data fall into three periods:
+
+* **May 2026 (before 20260601).** Floors of 0.4-2.8 s. Ordinary moves look
+  like later nights, but rotator-only moves step like 5 s polling (median
+  +4.6 s), filter-change overruns are ~3.6 s shorter (median 7.9 s against
+  11.5 s) and dome moves have fewer +5 s delays. Pooling them made the
+  2 s-polling rotator fit fail and blurred the dome and filter fits, so
+  they are left out (``min_day_obs``).
+* **20260603-20260630.** Floors of 4.5-6.8 s and 30-54% of ordinary moves
+  jumping: the scheduler not running at speed. All of these nights are
+  excluded automatically by the high-floor rule. There is no change at the
+  survey start (20260629): 0629 and 0630 behave like the rest of June.
+* **From 20260705.** Floors near 0.5 s (-0.4 s with 5 s polling) and a
+  flat lower edge; the ordinary jump rate falls from ~27% in early July to
+  under 10% by mid-July.
 
 How the data support the fit
 ============================
 
 * **A flat floor.** For ordinary moves, the 5th percentile of
-  gap - slew - floor is within 0.08 s of zero for every slew time from 3 to
-  20 s, so the slew model with a 3 s TMA settle has the right minimum shape
+  gap - slew - floor is within 0.05 s of zero for every slew-time bin from
+  3 to 20 s with more than a handful of visits (the 4-5 s bin has only 10),
+  so the slew model with a 3 s TMA settle has the right minimum shape
   and one floor per night is enough. Removing the settle made this lower
   edge slope by ~1.5 s between 3 and 12 s slews, because the settle sits on
   the TMA branch of the slew model, in parallel with the rotator.
@@ -155,8 +183,8 @@ How the data support the fit
   +10 s, the signature of a control-system polling loop. The 5 s steps
   appear from the 20261205 configuration change.
 * **Dome-limited moves.** Above 30 deg of azimuth change the spread widens
-  and its median rises with azimuth change (+0.9 s at 30-50 deg, ~+3 s
-  above 80 deg). Dome crawl made the lower edge flat up to ~30 deg; a
+  and its median rises with azimuth change (+0.9 s at 30-50 deg, +2.1 s at
+  50-80 deg, +3.0 s above 80 deg). Dome crawl made the lower edge flat up to ~30 deg; a
   faster dome maximum speed over-corrected, so the original speed is kept.
 * **Filter-pair dependence.** Filter-change overruns spread evenly from 0
   to 20 s and depend on the pair (shrunk shifts from +8.5 s for z->g to
@@ -167,15 +195,19 @@ How the data support the fit
   describes the delay as a probability whose weights depend only on slew
   time. Simulated and actual gaps for the same visit therefore scatter
   against each other; compare distributions, not individual visits.
-* **Simulations match.** Simulated and observed residual quantiles
-  (5th-95th) agree within ~0.3 s for every move type, and the simulated
-  visit-gap histogram matches for the nights used in the fit.
+* **Simulations match.** The largest difference between simulated and
+  observed residual quantiles (5th-95th) is 0.27 s for ordinary moves,
+  0.05 s and 0.09 s for rotator-only moves (2 s and 5 s polling), 0.59 s
+  for dome moves and 0.81 s for filter changes. Except for ordinary moves
+  (where night-to-night variation adds ~0.1 s), these are within what
+  sampling noise alone gives for the number of visits.
 
 Known limitations
 =================
 
-* The 99th percentiles of the simulated scatter run 1-4 s high.
-* Night-to-night variation of the ordinary jump rate (3-40% per night) is
+* The 99th percentiles of the simulated scatter run ~1-3 s high (most for
+  dome moves).
+* Night-to-night variation of the ordinary jump rate (0-40% per night) is
   not modeled.
 * Excluded slow-scheduler nights are not modeled; their simulated gaps are
   too short and too narrow.

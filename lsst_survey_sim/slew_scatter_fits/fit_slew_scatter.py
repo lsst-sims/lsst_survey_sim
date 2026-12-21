@@ -114,8 +114,11 @@ def fit_slew_scatter_cli(cli_args: list = []) -> int:
     parser.add_argument("visits", type=str, help="Parquet file of visits.")
     parser.add_argument("output", type=str, help="JSON file to write the fitted model to.")
     parser.add_argument("--night-col", type=str, default="day_obs", help="Column with the night label.")
+    parser.add_argument(
+        "--min-day-obs", type=int, default=20260601, help="Leave out nights before this day_obs."
+    )
     args = parser.parse_args() if len(cli_args) == 0 else parser.parse_args(cli_args)
     logging.basicConfig(level=logging.INFO)
-    model = fit_slew_scatter(args.visits, args.output, night_col=args.night_col)
+    model = fit_slew_scatter(args.visits, args.output, night_col=args.night_col, min_day_obs=args.min_day_obs)
     model.summary()
     return 0

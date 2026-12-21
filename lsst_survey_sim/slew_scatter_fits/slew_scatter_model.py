@@ -5,7 +5,8 @@ Per visit: slew model time s, observed visit gap g, night (day_obs) n.
 1. Visits are ordered by (night, obs_start_mjd). The previous visit is
    used only if the visit_id counter is consecutive.
 2. d = g - s. Visits outside lower_cut <= d <= upper_cut (-10, +30 s)
-   are outside the model.
+   are outside the model, and so are nights before min_day_obs
+   (20260601).
 3. Night floor: `estimate_floor` of d over kept, non-dome visits with
    s <= slew_max_for_offset (30 s). Nights with fewer than
    min_night_points usable visits get floor 0 and are left out of the
@@ -111,6 +112,10 @@ class SlewResidualModel:
     max_floor_excess
         Nights whose floor is more than this (seconds) above their
         configuration's median floor are left out of the fit.
+    min_day_obs
+        Nights before this are left out of the fit and of `add_nights`
+        (default 20260601: May 2026 behaves differently, see the docs).
+        None keeps all nights.
     night_col
         Column holding the night label (day_obs).
     """
@@ -135,6 +140,7 @@ class SlewResidualModel:
         "min_config_visits",
         "max_floor_excess",
         "night_col",
+        "min_day_obs",
     )
 
     def __init__(
@@ -158,6 +164,7 @@ class SlewResidualModel:
         min_config_visits: int = 30,
         max_floor_excess: float = 3.0,
         night_col: str = "day_obs",
+        min_day_obs: int | None = 20260601,
     ) -> None:
         self.n_peaks: dict[str, int | None] = {
             "ordinary": 3,
@@ -184,6 +191,7 @@ class SlewResidualModel:
         self.min_config_visits = min_config_visits
         self.max_floor_excess = max_floor_excess
         self.night_col = night_col
+        self.min_day_obs = min_day_obs
 
         # Fitted state.
         self.floors: dict[Hashable, float] = {}
@@ -203,6 +211,31 @@ class SlewResidualModel:
         self._data: pd.DataFrame | None = None
 
     # ---------------- classification ---------------- #
+    @staticmethod
+    def _night_labels(nights: pd.Series) -> pd.Series:
+        """Night labels as integers when they are all integer-valued, so
+        that e.g. "20261214", 20261214.0 and 20261214 all match the fitted
+        nights. Other labels are returned unchanged.
+        """
+        numeric = pd.to_numeric(nights, errors="coerce")
+        if len(numeric) > 0 and bool(numeric.notna().all()) and bool((numeric % 1 == 0).all()):
+            return numeric.astype(np.int64)
+        return nights
+
+    def _drop_early_nights(self, c: pd.DataFrame) -> pd.DataFrame:
+        """Remove nights before ``min_day_obs`` (numeric labels only)."""
+        if self.min_day_obs is None or not pd.api.types.is_numeric_dtype(c["night"]):
+            return c
+        early = c["night"] < self.min_day_obs
+        if early.any():
+            LOGGER.info(
+                "Leaving out %d nights before %s (%d visits)",
+                c.loc[early, "night"].nunique(),
+                self.min_day_obs,
+                int(early.sum()),
+            )
+        return c.loc[~early]
+
     def _rot_config(
         self, nights: npt.ArrayLike, rotator_config: RotatorConfig, column: pd.Series | None
     ) -> npt.NDArray[np.str_]:
@@ -214,7 +247,8 @@ class SlewResidualModel:
         if isinstance(rotator_config, str):
             return np.full(len(nights_arr), rotator_config)
         if isinstance(rotator_config, Mapping):
-            return np.array([str(rotator_config[n]) for n in nights_arr])
+            cfg_map = {self._night_labels(pd.Series([k])).iloc[0]: v for k, v in rotator_config.items()}
+            return np.array([str(cfg_map[n]) for n in nights_arr])
         if callable(rotator_config):
             return np.array([str(rotator_config(n)) for n in nights_arr])
         raise ValueError("rotator_config must be None, a label, a mapping or a function")
@@ -240,6 +274,7 @@ class SlewResidualModel:
             raise KeyError(f"missing columns: {missing}")
         if self.night_col != "night":
             df = df.drop(columns=["night"], errors="ignore").rename(columns={self.night_col: "night"})
+        df = df.assign(night=self._night_labels(df["night"]))
         c = df.sort_values(["night", "obs_start_mjd"]).copy()
         prev = c.groupby("night", sort=False).shift(1)
         c["consecutive"] = (c.visit_id - prev.visit_id == 1) & prev.visit_id.notna()
@@ -330,7 +365,9 @@ class SlewResidualModel:
         self : `SlewResidualModel`
         """
         df = df.drop_duplicates("visit_id", keep="last")
-        c = self.classify(df, rotator_config)
+        # Classify before dropping early nights, so the first visit after
+        # min_day_obs keeps its previous visit.
+        c = self._drop_early_nights(self.classify(df, rotator_config))
 
         # Night floors, and exclusion of nights with excessive floors.
         self.floors, self.night_config, too_small = self._night_floors(c)
@@ -341,7 +378,8 @@ class SlewResidualModel:
         self.config_floor_median = {str(k): float(v[cfg == k].median()) for k in cfg.unique()}
         self.config_floor_median["__all__"] = float(v.median())
         self.auto_excluded_nights = [n for n in ok if self._high_floor(n)]
-        self.user_excluded_nights = list(exclude_nights)
+        excl = list(exclude_nights)
+        self.user_excluded_nights = list(self._night_labels(pd.Series(excl))) if excl else []
         drop = set(too_small) | set(self.auto_excluded_nights) | set(self.user_excluded_nights)
         if self.auto_excluded_nights:
             LOGGER.info(
@@ -476,7 +514,9 @@ class SlewResidualModel:
             One row per added night: floor, configuration, reference
             floor and status.
         """
-        c = self.classify(df.drop_duplicates("visit_id", keep="last"), rotator_config)
+        c = self._drop_early_nights(
+            self.classify(df.drop_duplicates("visit_id", keep="last"), rotator_config)
+        )
         if not replace:
             c = c[~c.night.isin(list(self.floors))]
         floors, configs, too_small = self._night_floors(c)
@@ -622,13 +662,15 @@ class SlewResidualModel:
             Visits (see `classify`); visit_gap is not needed.
         offset
             Night floor to use: "fitted" (each night's own floor; the
-            configuration mean for nights without one), "mean"
+            configuration mean, with an info log message, for nights
+            without one), "mean"
             (configuration mean), "draw" (one floor per night drawn from
             the configuration's spread) or a number.
         rotator_config
             Rotator configuration label(s); see the module docstring.
         what
             "gap" (slew_model + floor + scatter) or "scatter".
+            "gap" reproduces the actual visit gap values better.
         seed
             Random seed or generator.
 
@@ -655,6 +697,7 @@ class SlewResidualModel:
         if what != "gap":
             raise ValueError("what must be 'gap' or 'scatter'")
         floor = np.empty(len(c))
+        fallback: list[str] = []
         for n, idx in c.groupby("night").indices.items():
             cfg = str(c.rot_config.to_numpy()[idx[0]])
             mean, std = self.offset_distribution(cfg)
@@ -663,12 +706,20 @@ class SlewResidualModel:
             elif offset == "fitted":
                 has_floor = n in self.floors and n not in self.excluded_nights
                 floor[idx] = self.floors[n] if has_floor else mean
+                if not has_floor:
+                    fallback.append(f"{n} ({cfg}: {mean:.2f}s)")
             elif offset == "mean":
                 floor[idx] = mean
             elif offset == "draw":
                 floor[idx] = rng.normal(mean, std)
             else:
                 raise ValueError("offset must be 'fitted', 'mean', 'draw' or a number")
+        if fallback:
+            LOGGER.info(
+                "No fitted floor for nights %s; using the mean floor of fitted nights "
+                "with the same rotator configuration.",
+                ", ".join(fallback),
+            )
         gap = c.slew_model.to_numpy() + floor + r
         return pd.Series(gap, index=c.index).reindex(df.index)
 
