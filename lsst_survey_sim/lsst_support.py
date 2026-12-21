@@ -3,8 +3,6 @@ import sqlite3
 import warnings
 
 import astropy
-import lsst_survey_sim
-from lsst_survey_sim.slew_scatter_fits import load_slew_scatter_model
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
@@ -28,6 +26,8 @@ from rubin_scheduler.site_models import (
     UnscheduledDowntimeData,
 )
 from rubin_scheduler.utils import DEFAULT_NSIDE, SURVEY_START_MJD, Site
+
+from lsst_survey_sim.slew_scatter_fits import load_slew_scatter_model
 
 """Module supporting the configuration of simulation inputs."""
 
