@@ -718,7 +718,7 @@ def setup_observatory_summit(
                 f"Setting up summit observatory with altitude_maxspeed {tma_performance['altitude_maxspeed']}"
             )
         except KeyError:
-            LOGGER.info("EFD not accessible. Using default summit-20.")
+            LOGGER.info("EFD not accessible. Will fall back to CURRENT_TMA_DEFAULT.")
             time_setup = None
     # "summit-20 TMA" - but this is a label from the summit, not 20% in all
     else:
@@ -743,7 +743,7 @@ def setup_observatory_simulation(
     cloud_db: str | None = None,
     too_server: SimTargetooServer | None = None,
 ) -> ModelObservatory:
-    """Configure a `summit-10` model observatory.
+    """Configure a 20% TMA model observatory.
     This approximates average summit performance at present.
 
     Parameters
