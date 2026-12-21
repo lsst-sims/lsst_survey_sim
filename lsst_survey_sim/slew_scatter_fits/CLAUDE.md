@@ -37,9 +37,15 @@ refit or model change (its numbers come from the packaged fit).
   after). Earlier I (wrongly) modelled this as poll_2s/poll_5s configs; the
   user corrected it on 2026-12-21. Verified: at fixed dec, nights before and
   after 20261205 behave the same.
-- The night floor did drop by ~1 s from 20261205, at all declinations; the
-  cause is unknown. The `config` labels (default before_/from_20261205) now
-  only group night floors.
+- The night floor drops by ~1 s at 20261207 (the user spotted this; I had
+  used 20261205), at all declinations; cause unknown. 20261205-1206 are
+  in between (-0.12 s). From 20261207 the ordinary ~+5 s peak share also
+  rises (median 7% -> 25% per night, p=0.001), and the ordinary jumps
+  become a narrow +4.3 s peak instead of a broad 3-12 s hump. Not a clean
+  step: the peak share was 14-18% on 20261129-1201 and varies 0-34% per
+  night after. `config` labels (default before_/from_20261207) group night
+  floors and select the ordinary fit (one per config with >= 1000 ordinary
+  moves; pooled fit as fallback).
 - Nights with very high floors (> 3 s above their config median) are nights
   where the scheduler scripts were not running at speed. Exclude them from
   the fit, automatically, for new data too (`max_floor_excess`).
@@ -81,7 +87,7 @@ refit or model change (its numbers come from the packaged fit).
      in slew bins 3-4, 4-5, 5-6, 6-8, 8-12, 12-20 s should all be ~0
      (within ~0.1 s). If it slopes, the slew model changed shape (compare
      old vs new slew_model per visit_id; check which branch changed).
-   - Per move type (ordinary, rotator split by dec <= / > -15, dome,
+   - Per move type (ordinary per config, rotator split by dec <= / > -15, dome,
      filter): simulated vs observed r quantiles 5/25/50/75/95%, compared
      with a parametric-bootstrap noise level for that sample size (small
      groups: ~1-3 s by chance).
@@ -124,6 +130,8 @@ user expected.
   floors can show slopes that are not there within any night.
 - Check bin counts before quoting a bin: the ordinary 4-5 s slew bin has
   only ~10 visits.
+- Find change dates from per-night values (floor, peak share), not from a
+  date I assumed: the floor step is 20261207, not 20261205.
 - Before attributing a change to a date or configuration, check whether
   the pointing/field mix changed (dec, alt, az, observing mode); the
   rotator "polling" story was really a declination effect.
@@ -148,9 +156,6 @@ user expected.
 
 ## Open ideas (not done)
 
-- Fit ordinary moves per night configuration (from 20261205 ordinary jumps
-  are more frequent, 26-28% vs ~20%, and form a tight +4-6 s peak); cut the
-  remaining histogram mismatch ~25% in a test.
 - If observation_reason becomes available in the visit file, check whether
   it explains the rotator mode (and other jumps) better than geometry.
 - Per-night jump-rate variation (0-40%) is not modeled.
