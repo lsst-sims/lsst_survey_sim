@@ -11,13 +11,12 @@ class TestSlewScatterFits(unittest.TestCase):
     def test_sample_scatter(self) -> None:
         model = load_slew_scatter_model()
         n = 1000
-        rot_config = next(iter(model.rotator))
         for move_type in MOVE_TYPES:
             r = model.sample_scatter(
                 slew_model=np.full(n, 6.0),
                 move_type=move_type,
                 filter_pair="r->i",
-                rot_config=rot_config,
+                dec=-30.0,
                 seed=42,
                 d_az=np.full(n, 60.0),
             )
@@ -38,6 +37,7 @@ class TestSlewScatterFits(unittest.TestCase):
                 band="r",
                 azimuth=180.0 + 3.0 * np.arange(n),
                 physical_rotator_angle=np.zeros(n),
+                s_dec=np.full(n, -30.0),
             )
         )
 
@@ -69,6 +69,15 @@ class TestSlewScatterFits(unittest.TestCase):
             len(SlewResidualModel(min_day_obs=None)._drop_early_nights(model.classify(visits))), 40
         )
 
+    def test_rotator_depends_on_dec(self) -> None:
+        # Rotator-only delays are longer for near-equatorial pointings.
+        model = load_slew_scatter_model()
+        n = 4000
+        south = model.sample_scatter(np.full(n, 4.0), "rotator", dec=-50.0, seed=5)
+        equator = model.sample_scatter(np.full(n, 4.0), "rotator", dec=2.0, seed=5)
+        self.assertLess(np.median(south), 3.0)
+        self.assertGreater(np.median(equator), 4.0)
+
     def test_sample_gaps(self) -> None:
         model = load_slew_scatter_model()
         n = 20
@@ -82,6 +91,7 @@ class TestSlewScatterFits(unittest.TestCase):
                 band="r",
                 azimuth=180.0 + 3.0 * np.arange(n),
                 physical_rotator_angle=np.zeros(n),
+                s_dec=np.full(n, -30.0),
             )
         )
         gaps = model.sample(visits, offset="mean", seed=1)

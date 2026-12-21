@@ -29,10 +29,17 @@ refit or model change (its numbers come from the packaged fit).
 - Dome crawl is on: the dome starts and ends at max speed, accelerating
   outside the visit gap, so dome acceleration is irrelevant. The original
   dome max speed is kept (a faster speed over-corrected).
-- 2026-12-05 (`day_obs` 20261205) was a configuration update that changed
-  rotator polling to 5 s (the "regression"). The user plans to switch it
-  back to 2 s: label those future nights "poll_2s" (rotator_config column
-  or argument). The default threshold rule does not know about this.
+- Rotator-dominated slews come from one observing mode (a subset of
+  `observation_reason`, not in the visit file). Their +2/+5/+10 s delays
+  depend on the declination (s_dec) of the pointing, NOT on a rotator
+  polling configuration: the configurations did not change on 20261205,
+  the mix of fields observed in this mode did (COSMOS, dec ~+2, dominates
+  after). Earlier I (wrongly) modelled this as poll_2s/poll_5s configs; the
+  user corrected it on 2026-12-21. Verified: at fixed dec, nights before and
+  after 20261205 behave the same.
+- The night floor did drop by ~1 s from 20261205, at all declinations; the
+  cause is unknown. The `config` labels (default before_/from_20261205) now
+  only group night floors.
 - Nights with very high floors (> 3 s above their config median) are nights
   where the scheduler scripts were not running at speed. Exclude them from
   the fit, automatically, for new data too (`max_floor_excess`).
@@ -53,11 +60,10 @@ refit or model change (its numbers come from the packaged fit).
   June nights (20260603-20260630, incl. 0629/0630) and 20261128 are
   auto-excluded for high floors; 20261204 has too few visits. Used: 18,779
   visits from 39 nights (20260705-20261220).
-- May 2026 differs: rotator-only moves step like 5 s polling (median
-  +4.6 s; breaks the 2 s rotator fit when pooled), filter overruns ~3.6 s
-  shorter, fewer +5 s dome delays. Ordinary moves in May look like later
-  nights. Tested labelling May as its own rotator config: rotator fits fine,
-  but dome/filter fits for Jul-Dec got worse; the user chose to drop May.
+- May 2026 differs: filter overruns ~3.6 s shorter, fewer +5 s dome delays.
+  Ordinary moves in May look like later nights. May's rotator-only moves
+  (34, all at dec ~+2) land near +4.6 s, consistent with the declination
+  dependence (~0.7 s lower). The user chose to drop May (min_day_obs).
 - June 2026: floors 4.5-6.8 s, 30-54% ordinary jumps (scheduler not at
   speed). Within-night lower edge is still mostly flat; night 20260611 is
   odd (median slew 12.9 s).
@@ -69,14 +75,16 @@ refit or model change (its numbers come from the packaged fit).
 
 1. `fit_slew_scatter <parquet> lsst_survey_sim/slew_scatter_fits/data/slew_scatter_model.json`
    (~1.5 min for ~20k visits). Check the log: which nights were excluded
-   automatically, counts per move type, rotator configs fitted.
+   automatically, counts per move type, nights per config.
 2. Validate (all on the visits used in the fit, i.e. the `used` mask):
    - Lower edge: 5th percentile of r = gap - slew - floor for ordinary moves
      in slew bins 3-4, 4-5, 5-6, 6-8, 8-12, 12-20 s should all be ~0
      (within ~0.1 s). If it slopes, the slew model changed shape (compare
      old vs new slew_model per visit_id; check which branch changed).
-   - Per move type (ordinary, rotator per config, dome, filter): simulated vs
-     observed r quantiles 5/25/50/75/95% within ~0.3 s.
+   - Per move type (ordinary, rotator split by dec <= / > -15, dome,
+     filter): simulated vs observed r quantiles 5/25/50/75/95%, compared
+     with a parametric-bootstrap noise level for that sample size (small
+     groups: ~1-3 s by chance).
    - Gap histogram (sample(offset="fitted")) vs actual, excluding
      auto-excluded nights.
 3. Update the numbers in `docs/slew_scatter.rst` (floors per config, peak
@@ -116,6 +124,9 @@ user expected.
   floors can show slopes that are not there within any night.
 - Check bin counts before quoting a bin: the ordinary 4-5 s slew bin has
   only ~10 visits.
+- Before attributing a change to a date or configuration, check whether
+  the pointing/field mix changed (dec, alt, az, observing mode); the
+  rotator "polling" story was really a declination effect.
 - Dome fit (~250 visits) is loosely constrained: refits on nearly the same
   data give quite different peaks (e.g. -22/-0.5/+4.9 vs -1.1/+2.3/+24) that
   describe the same distribution. Judge it by simulated-vs-observed
@@ -137,9 +148,11 @@ user expected.
 
 ## Open ideas (not done)
 
-- Fit ordinary moves per rotator configuration (5 s polling makes ordinary
-  jumps a tight +4-6 s peak); cut the remaining histogram mismatch ~25% in a
-  test.
+- Fit ordinary moves per night configuration (from 20261205 ordinary jumps
+  are more frequent, 26-28% vs ~20%, and form a tight +4-6 s peak); cut the
+  remaining histogram mismatch ~25% in a test.
+- If observation_reason becomes available in the visit file, check whether
+  it explains the rotator mode (and other jumps) better than geometry.
 - Per-night jump-rate variation (0-40%) is not modeled.
 - Per-configuration fits for all move types (would allow modelling May-like
   periods instead of dropping them).

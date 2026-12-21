@@ -12,7 +12,7 @@ Per visit: slew model time s, observed visit gap g, night (day_obs) n.
    min_night_points usable visits get floor 0 and are left out of the
    fit; a night with more visits that all fail the cuts raises.
    Nights whose floor is more than max_floor_excess (3 s) above the
-   median floor of their rotator configuration are left out of the fit
+   median floor of their configuration are left out of the fit
    automatically (scheduler not running at speed).
 4. Residual r = d - floor. Peaks are truncated at -1 s
    (min_residual), or -6 s for dome moves (dome_min_residual).
@@ -24,15 +24,16 @@ Per visit: slew model time s, observed visit gap g, night (day_obs) n.
    "ordinary" everything else
 6. Scatter models (truncated ExGauss mixtures):
    ordinary : weights depend on the slew model time
-   rotator  : one mixture per rotator (control-system) configuration
+   rotator  : weights depend on the declination (s_dec) of the pointing
    dome     : weights depend on the absolute change in azimuth
    filter   : per filter-pair shift (shrunk to the overall median)
               plus one shared shape
 
-The rotator configuration of each visit comes from the
-``rotator_config`` argument (label, dict night -> label, or callable),
-a ``rotator_config`` column, or the default rule
-``day_obs >= 20261205 -> "poll_5s"`` else ``"poll_2s"``.
+Each night has a configuration label, used to group night floors (the
+floor dropped by ~1 s from 20261205). It comes from the ``config``
+argument (label, dict night -> label, or callable), a ``config`` column,
+or the default rule ``day_obs >= 20261205 -> "from_20261205"`` else
+``"before_20261205"``.
 """
 
 __all__ = ["MOVE_TYPES", "SlewResidualModel"]
@@ -63,11 +64,12 @@ REQUIRED_COLUMNS = (
     "band",
     "azimuth",
     "physical_rotator_angle",
+    "s_dec",
 )
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 FloatArray = npt.NDArray[np.float64]
-RotatorConfig = str | Mapping[Hashable, str] | Callable[[Hashable], str] | None
+NightConfig = str | Mapping[Hashable, str] | Callable[[Hashable], str] | None
 
 
 class SlewResidualModel:
@@ -105,10 +107,11 @@ class SlewResidualModel:
         Truncation of the scatter for dome moves (seconds).
     dome_weight_degree
         Polynomial degree (in log azimuth change) of the dome weights.
-    rotator_config_threshold
-        Default rule: nights >= this are "poll_5s", else "poll_2s".
-    min_config_visits
-        Minimum rotator-only visits to fit a configuration.
+    rotator_weight_degree
+        Polynomial degree (in declination) of the rotator-only weights.
+    config_threshold
+        Default rule: nights >= this are "from_<threshold>", else
+        "before_<threshold>".
     max_floor_excess
         Nights whose floor is more than this (seconds) above their
         configuration's median floor are left out of the fit.
@@ -136,8 +139,8 @@ class SlewResidualModel:
         "dome_az_min",
         "dome_min_residual",
         "dome_weight_degree",
-        "rotator_config_threshold",
-        "min_config_visits",
+        "rotator_weight_degree",
+        "config_threshold",
         "max_floor_excess",
         "night_col",
         "min_day_obs",
@@ -160,8 +163,8 @@ class SlewResidualModel:
         dome_az_min: float = 30.0,
         dome_min_residual: float = -6.0,
         dome_weight_degree: int = 1,
-        rotator_config_threshold: int = 20261205,
-        min_config_visits: int = 30,
+        rotator_weight_degree: int = 1,
+        config_threshold: int = 20261205,
         max_floor_excess: float = 3.0,
         night_col: str = "day_obs",
         min_day_obs: int | None = 20260601,
@@ -187,8 +190,8 @@ class SlewResidualModel:
         self.dome_az_min = dome_az_min
         self.dome_min_residual = float(dome_min_residual)
         self.dome_weight_degree = dome_weight_degree
-        self.rotator_config_threshold = rotator_config_threshold
-        self.min_config_visits = min_config_visits
+        self.rotator_weight_degree = rotator_weight_degree
+        self.config_threshold = config_threshold
         self.max_floor_excess = max_floor_excess
         self.night_col = night_col
         self.min_day_obs = min_day_obs
@@ -202,7 +205,7 @@ class SlewResidualModel:
         self.config_floor_median: dict[str, float] = {}
         self.counts: dict[str, Any] = {}
         self.ordinary = PeakMixture()
-        self.rotator: dict[str, PeakMixture] = {}
+        self.rotator = PeakMixture()
         self.dome = PeakMixture()
         self.filter = PeakMixture()
         self.filter_shift: dict[str, float] = {}
@@ -236,24 +239,25 @@ class SlewResidualModel:
             )
         return c.loc[~early]
 
-    def _rot_config(
-        self, nights: npt.ArrayLike, rotator_config: RotatorConfig, column: pd.Series | None
+    def _config(
+        self, nights: npt.ArrayLike, config: NightConfig, column: pd.Series | None
     ) -> npt.NDArray[np.str_]:
         nights_arr = np.asarray(nights)
-        if rotator_config is None:
+        if config is None:
             if column is not None:
                 return np.asarray(column.astype(str).to_numpy(), dtype=str)
-            return np.where(nights_arr >= self.rotator_config_threshold, "poll_5s", "poll_2s")
-        if isinstance(rotator_config, str):
-            return np.full(len(nights_arr), rotator_config)
-        if isinstance(rotator_config, Mapping):
-            cfg_map = {self._night_labels(pd.Series([k])).iloc[0]: v for k, v in rotator_config.items()}
+            t = self.config_threshold
+            return np.where(nights_arr >= t, f"from_{t}", f"before_{t}")
+        if isinstance(config, str):
+            return np.full(len(nights_arr), config)
+        if isinstance(config, Mapping):
+            cfg_map = {self._night_labels(pd.Series([k])).iloc[0]: v for k, v in config.items()}
             return np.array([str(cfg_map[n]) for n in nights_arr])
-        if callable(rotator_config):
-            return np.array([str(rotator_config(n)) for n in nights_arr])
-        raise ValueError("rotator_config must be None, a label, a mapping or a function")
+        if callable(config):
+            return np.array([str(config(n)) for n in nights_arr])
+        raise ValueError("config must be None, a label, a mapping or a function")
 
-    def classify(self, df: pd.DataFrame, rotator_config: RotatorConfig = None) -> pd.DataFrame:
+    def classify(self, df: pd.DataFrame, config: NightConfig = None) -> pd.DataFrame:
         """Sorted copy of ``df`` (original index kept) with the move type
         and helper columns.
 
@@ -262,8 +266,8 @@ class SlewResidualModel:
         df
             Visits, with the columns in ``REQUIRED_COLUMNS``, the night
             column and (for fitting) visit_gap.
-        rotator_config
-            Rotator configuration label(s); see the module docstring.
+        config
+            Night configuration label(s); see the module docstring.
 
         Returns
         -------
@@ -298,8 +302,8 @@ class SlewResidualModel:
         )
         # Small slews with unknown rotator motion cannot be classified.
         c["classifiable"] = c.consecutive & ~((c.slew_distance < self.rot_slew_max) & c.d_rot_phys.isna())
-        col = c["rotator_config"] if "rotator_config" in c.columns else None
-        c["rot_config"] = self._rot_config(c.night.to_numpy(), rotator_config, col)
+        col = c["config"] if "config" in c.columns else None
+        c["night_config"] = self._config(c.night.to_numpy(), config, col)
         return c
 
     # ---------------- night floors ---------------- #
@@ -321,7 +325,7 @@ class SlewResidualModel:
                 floors[n] = 0.0
             else:
                 floors[n] = estimate_floor(dd.to_numpy(), **self.floor_kw)
-            configs[n] = str(sub.rot_config.mode().iloc[0])
+            configs[n] = str(sub.night_config.mode().iloc[0])
         return floors, configs, too_small
 
     def _reference_floor(self, cfg: str) -> float:
@@ -336,7 +340,7 @@ class SlewResidualModel:
     def fit(
         self,
         df: pd.DataFrame,
-        rotator_config: RotatorConfig = None,
+        config: NightConfig = None,
         exclude_nights: Iterable[Hashable] = (),
         n_restarts: int = 6,
         seed: int = 0,
@@ -351,8 +355,8 @@ class SlewResidualModel:
         ----------
         df
             Visits (see `classify`), including visit_gap.
-        rotator_config
-            Rotator configuration label(s); see the module docstring.
+        config
+            Night configuration label(s); see the module docstring.
         exclude_nights
             Further nights to leave out of the fit.
         n_restarts
@@ -367,7 +371,7 @@ class SlewResidualModel:
         df = df.drop_duplicates("visit_id", keep="last")
         # Classify before dropping early nights, so the first visit after
         # min_day_obs keeps its previous visit.
-        c = self._drop_early_nights(self.classify(df, rotator_config))
+        c = self._drop_early_nights(self.classify(df, config))
 
         # Night floors, and exclusion of nights with excessive floors.
         self.floors, self.night_config, too_small = self._night_floors(c)
@@ -398,8 +402,8 @@ class SlewResidualModel:
             below_floor=int((c.keep & (c.r < c.lower)).sum()),
             used=int(len(u)),
             by_type={str(k): int(val) for k, val in u.move_type.value_counts().items()},
-            rotator_by_config={
-                str(k): int(val) for k, val in u[u.move_type == "rotator"].rot_config.value_counts().items()
+            nights_by_config={
+                str(k): int(val) for k, val in u.groupby("night_config").night.nunique().items()
             },
         )
 
@@ -411,22 +415,27 @@ class SlewResidualModel:
             o.r.to_numpy(), o.slew_model.to_numpy(), self.min_residual, n_restarts, seed
         )
 
-        # Rotator-only moves: one fit per configuration.
-        self.rotator = {}
+        # Rotator-only moves: weights depend on the declination.
         ro = u[u.move_type == "rotator"]
-        for rcfg, sub in ro.groupby("rot_config"):
-            if len(sub) < self.min_config_visits:
-                LOGGER.info("Rotator config %r: only %d visits, not fitted", rcfg, len(sub))
-                continue
-            LOGGER.info("Fitting rotator-only moves, config %r (%d visits)", rcfg, len(sub))
-            k = self.n_peaks["rotator"]
-            self.rotator[str(rcfg)] = (
-                PeakMixture(k).fit(sub.r.to_numpy(), None, self.min_residual, n_restarts, seed)
-                if k
-                else fit_best_k(
-                    sub.r.to_numpy(), None, self.min_residual, (1, 2, 3, 4), n_restarts=n_restarts, seed=seed
-                )
+        LOGGER.info("Fitting rotator-only moves (%d visits)", len(ro))
+        k = self.n_peaks["rotator"]
+        deg = self.rotator_weight_degree
+        self.rotator = (
+            PeakMixture(k, deg if k > 1 else 0, False, "linear").fit(
+                ro.r.to_numpy(), ro.s_dec.to_numpy(), self.min_residual, n_restarts, seed
             )
+            if k
+            else fit_best_k(
+                ro.r.to_numpy(),
+                ro.s_dec.to_numpy(),
+                self.min_residual,
+                (1, 2, 3, 4),
+                weight_degree=deg,
+                s_transform="linear",
+                n_restarts=n_restarts,
+                seed=seed,
+            )
+        )
 
         # Dome-limited moves: weights depend on the azimuth change.
         dm = u[u.move_type == "dome"]
@@ -479,20 +488,18 @@ class SlewResidualModel:
         bad = set(self.excluded_nights) | set(self.user_excluded_nights) | set(self.auto_excluded_nights)
         return [n for n in self.floors if n not in bad]
 
-    def offset_distribution(self, rot_config: str | None = None) -> tuple[float, float]:
+    def offset_distribution(self, config: str | None = None) -> tuple[float, float]:
         """(mean, std) of the floors of nights used in the fit,
-        optionally only for nights with configuration ``rot_config``.
+        optionally only for nights with configuration ``config``.
         """
         ns = self._fitted_floor_nights()
-        if rot_config is not None:
-            ns_cfg = [n for n in ns if str(self.night_config[n]) == str(rot_config)]
+        if config is not None:
+            ns_cfg = [n for n in ns if str(self.night_config[n]) == str(config)]
             ns = ns_cfg or ns
         v = np.array([self.floors[n] for n in ns])
         return float(v.mean()), float(v.std())
 
-    def add_nights(
-        self, df: pd.DataFrame, rotator_config: RotatorConfig = None, replace: bool = False
-    ) -> pd.DataFrame:
+    def add_nights(self, df: pd.DataFrame, config: NightConfig = None, replace: bool = False) -> pd.DataFrame:
         """Add floors for new nights without refitting the peaks.
 
         Uses the same floor rule and high-floor exclusion as `fit`,
@@ -503,8 +510,8 @@ class SlewResidualModel:
         ----------
         df
             Visits for the new nights, including visit_gap.
-        rotator_config
-            Rotator configuration label(s); see the module docstring.
+        config
+            Night configuration label(s); see the module docstring.
         replace
             Recompute floors of nights already in the model.
 
@@ -514,9 +521,7 @@ class SlewResidualModel:
             One row per added night: floor, configuration, reference
             floor and status.
         """
-        c = self._drop_early_nights(
-            self.classify(df.drop_duplicates("visit_id", keep="last"), rotator_config)
-        )
+        c = self._drop_early_nights(self.classify(df.drop_duplicates("visit_id", keep="last"), config))
         if not replace:
             c = c[~c.night.isin(list(self.floors))]
         floors, configs, too_small = self._night_floors(c)
@@ -534,13 +539,13 @@ class SlewResidualModel:
                 status = "excluded: high floor"
             else:
                 status = "ok"
-            if str(configs[n]) not in self.rotator:
-                status += f"; no rotator-only fit for config {configs[n]!r} yet"
+            if str(configs[n]) not in self.config_floor_median:
+                status += f"; new config {configs[n]!r} (reference floor: all nights)"
             rows.append(
                 dict(
                     night=n,
                     floor=floors[n],
-                    rot_config=configs[n],
+                    config=configs[n],
                     reference_floor=self._reference_floor(configs[n]),
                     status=status,
                 )
@@ -556,7 +561,7 @@ class SlewResidualModel:
         slew_model: npt.ArrayLike,
         move_type: npt.ArrayLike,
         filter_pair: npt.ArrayLike | None = None,
-        rot_config: npt.ArrayLike | None = None,
+        dec: npt.ArrayLike | None = None,
         seed: np.random.Generator | int | None = None,
         d_az: npt.ArrayLike | None = None,
     ) -> FloatArray:
@@ -570,8 +575,9 @@ class SlewResidualModel:
             One of ``MOVE_TYPES`` per visit (or a single value).
         filter_pair
             "prev->new" band pair, for filter changes.
-        rot_config
-            Rotator configuration, for rotator-only moves.
+        dec
+            Declination of the pointing (s_dec, deg), for rotator-only
+            moves.
         seed
             Random seed or generator.
         d_az
@@ -588,7 +594,7 @@ class SlewResidualModel:
         n = len(s)
         mt = np.broadcast_to(np.asarray(move_type), (n,))
         fp = np.broadcast_to(np.asarray(filter_pair if filter_pair is not None else ""), (n,))
-        rc = np.broadcast_to(np.asarray(rot_config if rot_config is not None else ""), (n,))
+        dc = np.broadcast_to(np.asarray(dec if dec is not None else np.nan, dtype=float), (n,))
         az = np.broadcast_to(np.asarray(d_az if d_az is not None else np.nan, dtype=float), (n,))
         unknown = set(np.unique(mt)) - set(MOVE_TYPES)
         if unknown:
@@ -597,11 +603,11 @@ class SlewResidualModel:
         m = mt == "ordinary"
         if m.any():
             r[m] = self.ordinary.sample(int(m.sum()), s[m], self.min_residual, rng)
-        for cfg in np.unique(rc[mt == "rotator"]):
-            m = (mt == "rotator") & (rc == cfg)
-            if str(cfg) not in self.rotator:
-                raise KeyError(f"no rotator-only fit for configuration {cfg!r}; fitted: {list(self.rotator)}")
-            r[m] = self.rotator[str(cfg)].sample(int(m.sum()), None, self.min_residual, rng)
+        m = mt == "rotator"
+        if m.any():
+            if self.rotator.uses_s and np.isnan(dc[m]).any():
+                raise ValueError("rotator-only moves need dec")
+            r[m] = self.rotator.sample(int(m.sum()), dc[m], self.min_residual, rng)
         m = mt == "dome"
         if m.any():
             if np.isnan(az[m]).any():
@@ -619,7 +625,7 @@ class SlewResidualModel:
         slew_model: npt.ArrayLike,
         move_type: npt.ArrayLike,
         filter_pair: npt.ArrayLike | None = None,
-        rot_config: npt.ArrayLike | None = None,
+        dec: npt.ArrayLike | None = None,
         d_az: npt.ArrayLike | None = None,
     ) -> FloatArray:
         """Log density of scatter ``r`` (arguments as `sample_scatter`)."""
@@ -628,15 +634,15 @@ class SlewResidualModel:
         s = np.broadcast_to(np.asarray(slew_model, dtype=float), (n,))
         mt = np.broadcast_to(np.asarray(move_type), (n,))
         fp = np.broadcast_to(np.asarray(filter_pair if filter_pair is not None else ""), (n,))
-        rc = np.broadcast_to(np.asarray(rot_config if rot_config is not None else ""), (n,))
+        dc = np.broadcast_to(np.asarray(dec if dec is not None else np.nan, dtype=float), (n,))
         az = np.broadcast_to(np.asarray(d_az if d_az is not None else np.nan, dtype=float), (n,))
         out = np.full(n, -np.inf)
         m = mt == "ordinary"
         if m.any():
             out[m] = self.ordinary.logpdf(rv[m], s[m], self.min_residual)
-        for cfg in np.unique(rc[mt == "rotator"]):
-            m = (mt == "rotator") & (rc == cfg)
-            out[m] = self.rotator[str(cfg)].logpdf(rv[m], None, self.min_residual)
+        m = mt == "rotator"
+        if m.any():
+            out[m] = self.rotator.logpdf(rv[m], dc[m], self.min_residual)
         m = mt == "dome"
         if m.any():
             out[m] = self.dome.logpdf(rv[m], az[m], self.dome_min_residual)
@@ -650,7 +656,7 @@ class SlewResidualModel:
         self,
         df: pd.DataFrame,
         offset: str | float = "fitted",
-        rotator_config: RotatorConfig = None,
+        config: NightConfig = None,
         what: str = "gap",
         seed: np.random.Generator | int | None = None,
     ) -> pd.Series:
@@ -666,8 +672,8 @@ class SlewResidualModel:
             without one), "mean"
             (configuration mean), "draw" (one floor per night drawn from
             the configuration's spread) or a number.
-        rotator_config
-            Rotator configuration label(s); see the module docstring.
+        config
+            Night configuration label(s); see the module docstring.
         what
             "gap" (slew_model + floor + scatter) or "scatter".
             "gap" reproduces the actual visit gap values better.
@@ -683,12 +689,12 @@ class SlewResidualModel:
         d = df.copy()
         if "visit_gap" not in d:
             d["visit_gap"] = d.slew_model
-        c = self.classify(d, rotator_config)
+        c = self.classify(d, config)
         r = self.sample_scatter(
             c.slew_model.to_numpy(),
             c.move_type.to_numpy(),
             c.filter_pair.to_numpy(),
-            c.rot_config.to_numpy(),
+            c.s_dec.to_numpy(),
             rng,
             d_az=c.d_az.to_numpy(),
         )
@@ -699,7 +705,7 @@ class SlewResidualModel:
         floor = np.empty(len(c))
         fallback: list[str] = []
         for n, idx in c.groupby("night").indices.items():
-            cfg = str(c.rot_config.to_numpy()[idx[0]])
+            cfg = str(c.night_config.to_numpy()[idx[0]])
             mean, std = self.offset_distribution(cfg)
             if isinstance(offset, (int, float)):
                 floor[idx] = offset
@@ -717,7 +723,7 @@ class SlewResidualModel:
         if fallback:
             LOGGER.info(
                 "No fitted floor for nights %s; using the mean floor of fitted nights "
-                "with the same rotator configuration.",
+                "with the same configuration.",
                 ", ".join(fallback),
             )
         gap = c.slew_model.to_numpy() + floor + r
@@ -730,7 +736,7 @@ class SlewResidualModel:
         lines = [
             f"visits: {ct['total']} total, {ct['pass_cuts']} pass cuts, "
             f"{ct['below_floor']} below the truncation, {ct['used']} used",
-            f"  used by move type: {ct['by_type']} | rotator by config: {ct['rotator_by_config']}",
+            f"  used by move type: {ct['by_type']} | nights by config: {ct['nights_by_config']}",
             f"nights excluded (too few visits, floor 0): {self.excluded_nights}",
             "  high floor (auto): "
             + str({n: round(self.floors[n], 2) for n in self.auto_excluded_nights})
@@ -747,9 +753,15 @@ class SlewResidualModel:
             lines.append(
                 f"  slew {sv:5.0f}s: weights {np.round(w, 3)} sigma {np.round(sg, 2)} tau {np.round(ta, 2)}"
             )
-        lines.append("ROTATOR-ONLY moves:")
-        for cfg, pm in self.rotator.items():
-            lines.append(f"  {cfg} ({pm.K} peaks, n={pm.n_obs}): {pm.describe()}")
+        rt = self.rotator
+        lines.append(
+            f"ROTATOR-ONLY ({rt.K} peaks, n={rt.n_obs}): peak locations {np.round(rt.peak_locations, 2)}"
+        )
+        dq = np.array([-60.0, -45.0, -30.0, -15.0, 0.0, 5.0])
+        for dv, w, sg, ta in zip(dq, rt.weights_at(dq), *rt.widths_at(dq)):
+            lines.append(
+                f"  dec {dv:5.0f}: weights {np.round(w, 3)} sigma {np.round(sg, 2)} tau {np.round(ta, 2)}"
+            )
         dm = self.dome
         lines.append(
             f"DOME MOVES (|d az| > {self.dome_az_min:g} deg; {dm.K} peaks, n={dm.n_obs}): "
@@ -784,8 +796,10 @@ class SlewResidualModel:
             raise RuntimeError("plot() needs a model fitted in this session")
         u = self._data[self._data.used]
         groups = [("ordinary", u[u.move_type == "ordinary"])]
+        rot = u[u.move_type == "rotator"]
         groups += [
-            (f"rotator {cfg}", u[(u.move_type == "rotator") & (u.rot_config == cfg)]) for cfg in self.rotator
+            ("rotator, dec <= -15", rot[rot.s_dec <= -15]),
+            ("rotator, dec > -15", rot[rot.s_dec > -15]),
         ]
         groups += [(f"dome (|d az| > {self.dome_az_min:g})", u[u.move_type == "dome"])]
         groups += [("filter change", u[u.move_type == "filter"])]
@@ -796,7 +810,7 @@ class SlewResidualModel:
                 np.repeat(g.slew_model.to_numpy(), 5),
                 np.repeat(g.move_type.to_numpy(), 5),
                 np.repeat(g.filter_pair.to_numpy(), 5),
-                np.repeat(g.rot_config.to_numpy(), 5),
+                np.repeat(g.s_dec.to_numpy(), 5),
                 seed,
                 d_az=np.repeat(g.d_az.to_numpy(), 5),
             )
@@ -824,7 +838,7 @@ class SlewResidualModel:
             user_excluded_nights=[str(n) for n in self.user_excluded_nights],
             config_floor_median=self.config_floor_median,
             ordinary=self.ordinary.to_dict(),
-            rotator={k: v.to_dict() for k, v in self.rotator.items()},
+            rotator=self.rotator.to_dict(),
             dome=self.dome.to_dict(),
             filter=self.filter.to_dict(),
             filter_shift=self.filter_shift,
@@ -860,7 +874,7 @@ class SlewResidualModel:
         m.user_excluded_nights = [key(k) for k in d["user_excluded_nights"]]
         m.config_floor_median = d["config_floor_median"]
         m.ordinary = PeakMixture.from_dict(d["ordinary"])
-        m.rotator = {k: PeakMixture.from_dict(v) for k, v in d["rotator"].items()}
+        m.rotator = PeakMixture.from_dict(d["rotator"])
         m.dome = PeakMixture.from_dict(d["dome"])
         m.filter = PeakMixture.from_dict(d["filter"])
         m.filter_shift = d["filter_shift"]
