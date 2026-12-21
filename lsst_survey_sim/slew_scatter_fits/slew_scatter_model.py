@@ -1,0 +1,828 @@
+"""Model of the scatter between the slew model and the observed visit gaps.
+
+Per visit: slew model time s, observed visit gap g, night (day_obs) n.
+
+1. Visits are ordered by (night, obs_start_mjd). The previous visit is
+   used only if the visit_id counter is consecutive.
+2. d = g - s. Visits outside lower_cut <= d <= upper_cut (-10, +30 s)
+   are outside the model.
+3. Night floor: `estimate_floor` of d over kept, non-dome visits with
+   s <= slew_max_for_offset (30 s). Nights with fewer than
+   min_night_points usable visits get floor 0 and are left out of the
+   fit; a night with more visits that all fail the cuts raises.
+   Nights whose floor is more than max_floor_excess (3 s) above the
+   median floor of their rotator configuration are left out of the fit
+   automatically (scheduler not running at speed).
+4. Residual r = d - floor. Peaks are truncated at -1 s
+   (min_residual), or -6 s for dome moves (dome_min_residual).
+5. Move types:
+   "filter"   band differs from the previous visit's band
+   "dome"     absolute change in azimuth > 30 deg (dome-limited)
+   "rotator"  slew_distance < 0.5 deg and absolute change in
+              physical_rotator_angle > 1 deg (rotator-limited)
+   "ordinary" everything else
+6. Scatter models (truncated ExGauss mixtures):
+   ordinary : weights depend on the slew model time
+   rotator  : one mixture per rotator (control-system) configuration
+   dome     : weights depend on the absolute change in azimuth
+   filter   : per filter-pair shift (shrunk to the overall median)
+              plus one shared shape
+
+The rotator configuration of each visit comes from the
+``rotator_config`` argument (label, dict night -> label, or callable),
+a ``rotator_config`` column, or the default rule
+``day_obs >= 20261205 -> "poll_5s"`` else ``"poll_2s"``.
+"""
+
+__all__ = ["MOVE_TYPES", "SlewResidualModel"]
+
+import json
+import logging
+from collections.abc import Callable, Hashable, Iterable, Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import numpy.typing as npt
+import pandas as pd
+
+from .peak_mixture import PeakMixture, estimate_floor, fit_best_k
+
+if TYPE_CHECKING:
+    from matplotlib.figure import Figure
+
+LOGGER = logging.getLogger(__name__)
+
+MOVE_TYPES = ("ordinary", "rotator", "dome", "filter")
+REQUIRED_COLUMNS = (
+    "visit_id",
+    "obs_start_mjd",
+    "slew_model",
+    "slew_distance",
+    "band",
+    "azimuth",
+    "physical_rotator_angle",
+)
+SCHEMA_VERSION = 5
+
+FloatArray = npt.NDArray[np.float64]
+RotatorConfig = str | Mapping[Hashable, str] | Callable[[Hashable], str] | None
+
+
+class SlewResidualModel:
+    """Per-night floor plus move-type dependent scatter between the slew
+    model and the observed visit gaps.
+
+    Parameters
+    ----------
+    n_peaks
+        Number of peaks per move type ("ordinary", "rotator", "dome",
+        "filter"); None chooses by BIC. Default: 3 for ordinary.
+    ordinary_weight_degree
+        Polynomial degree (in log slew time) of the ordinary weights.
+    ordinary_width_trend
+        Let ordinary peak widths vary with slew time.
+    lower_cut, upper_cut
+        Visits with visit_gap - slew_model outside this range are
+        outside the model (seconds).
+    min_night_points
+        Minimum usable visits for a night floor.
+    slew_max_for_offset
+        Only slews up to this time (seconds) set the night floor.
+    min_residual
+        Truncation of the scatter below the floor (seconds).
+    floor_kw
+        Keyword arguments for `estimate_floor`.
+    rot_slew_max, rot_min_move
+        Rotator-only moves: slew_distance below rot_slew_max (deg) and
+        rotator move above rot_min_move (deg).
+    pair_shrink
+        Pseudo-count shrinking filter-pair shifts to the overall median.
+    dome_az_min
+        Azimuth change (deg) above which a move is a dome move.
+    dome_min_residual
+        Truncation of the scatter for dome moves (seconds).
+    dome_weight_degree
+        Polynomial degree (in log azimuth change) of the dome weights.
+    rotator_config_threshold
+        Default rule: nights >= this are "poll_5s", else "poll_2s".
+    min_config_visits
+        Minimum rotator-only visits to fit a configuration.
+    max_floor_excess
+        Nights whose floor is more than this (seconds) above their
+        configuration's median floor are left out of the fit.
+    night_col
+        Column holding the night label (day_obs).
+    """
+
+    _CONFIG = (
+        "n_peaks",
+        "ordinary_weight_degree",
+        "ordinary_width_trend",
+        "lower_cut",
+        "upper_cut",
+        "min_night_points",
+        "slew_max_for_offset",
+        "min_residual",
+        "floor_kw",
+        "rot_slew_max",
+        "rot_min_move",
+        "pair_shrink",
+        "dome_az_min",
+        "dome_min_residual",
+        "dome_weight_degree",
+        "rotator_config_threshold",
+        "min_config_visits",
+        "max_floor_excess",
+        "night_col",
+    )
+
+    def __init__(
+        self,
+        n_peaks: dict[str, int | None] | None = None,
+        ordinary_weight_degree: int = 1,
+        ordinary_width_trend: bool = False,
+        lower_cut: float = -10.0,
+        upper_cut: float = 30.0,
+        min_night_points: int = 10,
+        slew_max_for_offset: float = 30.0,
+        min_residual: float = -1.0,
+        floor_kw: dict[str, Any] | None = None,
+        rot_slew_max: float = 0.5,
+        rot_min_move: float = 1.0,
+        pair_shrink: float = 10.0,
+        dome_az_min: float = 30.0,
+        dome_min_residual: float = -6.0,
+        dome_weight_degree: int = 1,
+        rotator_config_threshold: int = 20261205,
+        min_config_visits: int = 30,
+        max_floor_excess: float = 3.0,
+        night_col: str = "day_obs",
+    ) -> None:
+        self.n_peaks: dict[str, int | None] = {
+            "ordinary": 3,
+            "rotator": None,
+            "dome": None,
+            "filter": None,
+            **(n_peaks or {}),
+        }
+        self.ordinary_weight_degree = ordinary_weight_degree
+        self.ordinary_width_trend = ordinary_width_trend
+        self.lower_cut = lower_cut
+        self.upper_cut = upper_cut
+        self.min_night_points = min_night_points
+        self.slew_max_for_offset = slew_max_for_offset
+        self.min_residual = float(min_residual)
+        self.floor_kw: dict[str, Any] = {"stat": 0.1, **(floor_kw or {})}
+        self.rot_slew_max = rot_slew_max
+        self.rot_min_move = rot_min_move
+        self.pair_shrink = pair_shrink
+        self.dome_az_min = dome_az_min
+        self.dome_min_residual = float(dome_min_residual)
+        self.dome_weight_degree = dome_weight_degree
+        self.rotator_config_threshold = rotator_config_threshold
+        self.min_config_visits = min_config_visits
+        self.max_floor_excess = max_floor_excess
+        self.night_col = night_col
+
+        # Fitted state.
+        self.floors: dict[Hashable, float] = {}
+        self.night_config: dict[Hashable, str] = {}
+        self.excluded_nights: list[Hashable] = []
+        self.auto_excluded_nights: list[Hashable] = []
+        self.user_excluded_nights: list[Hashable] = []
+        self.config_floor_median: dict[str, float] = {}
+        self.counts: dict[str, Any] = {}
+        self.ordinary = PeakMixture()
+        self.rotator: dict[str, PeakMixture] = {}
+        self.dome = PeakMixture()
+        self.filter = PeakMixture()
+        self.filter_shift: dict[str, float] = {}
+        self.filter_global_shift = 0.0
+        self.filter_pair_counts: dict[str, int] = {}
+        self._data: pd.DataFrame | None = None
+
+    # ---------------- classification ---------------- #
+    def _rot_config(
+        self, nights: npt.ArrayLike, rotator_config: RotatorConfig, column: pd.Series | None
+    ) -> npt.NDArray[np.str_]:
+        nights_arr = np.asarray(nights)
+        if rotator_config is None:
+            if column is not None:
+                return np.asarray(column.astype(str).to_numpy(), dtype=str)
+            return np.where(nights_arr >= self.rotator_config_threshold, "poll_5s", "poll_2s")
+        if isinstance(rotator_config, str):
+            return np.full(len(nights_arr), rotator_config)
+        if isinstance(rotator_config, Mapping):
+            return np.array([str(rotator_config[n]) for n in nights_arr])
+        if callable(rotator_config):
+            return np.array([str(rotator_config(n)) for n in nights_arr])
+        raise ValueError("rotator_config must be None, a label, a mapping or a function")
+
+    def classify(self, df: pd.DataFrame, rotator_config: RotatorConfig = None) -> pd.DataFrame:
+        """Sorted copy of ``df`` (original index kept) with the move type
+        and helper columns.
+
+        Parameters
+        ----------
+        df
+            Visits, with the columns in ``REQUIRED_COLUMNS``, the night
+            column and (for fitting) visit_gap.
+        rotator_config
+            Rotator configuration label(s); see the module docstring.
+
+        Returns
+        -------
+        classified : `pd.DataFrame`
+        """
+        missing = [c for c in (*REQUIRED_COLUMNS, self.night_col) if c not in df.columns]
+        if missing:
+            raise KeyError(f"missing columns: {missing}")
+        if self.night_col != "night":
+            df = df.drop(columns=["night"], errors="ignore").rename(columns={self.night_col: "night"})
+        c = df.sort_values(["night", "obs_start_mjd"]).copy()
+        prev = c.groupby("night", sort=False).shift(1)
+        c["consecutive"] = (c.visit_id - prev.visit_id == 1) & prev.visit_id.notna()
+        c["d"] = c.visit_gap - c.slew_model
+        c["keep"] = (c.d >= self.lower_cut) & (c.d <= self.upper_cut)
+        c["filter_change"] = c.consecutive & (c.band != prev.band)
+        c["filter_pair"] = np.where(c.filter_change, prev.band.astype(str) + "->" + c.band.astype(str), "")
+        c["d_rot_phys"] = np.where(
+            c.consecutive, c.physical_rotator_angle - prev.physical_rotator_angle, np.nan
+        )
+        c["d_az"] = np.where(c.consecutive, np.abs((c.azimuth - prev.azimuth + 180) % 360 - 180), np.nan)
+        dome = ~c.filter_change & (c.d_az > self.dome_az_min)
+        rot = (
+            ~c.filter_change
+            & ~dome
+            & (c.slew_distance < self.rot_slew_max)
+            & (np.abs(c.d_rot_phys) > self.rot_min_move)
+        )
+        c["move_type"] = np.where(
+            c.filter_change, "filter", np.where(dome, "dome", np.where(rot, "rotator", "ordinary"))
+        )
+        # Small slews with unknown rotator motion cannot be classified.
+        c["classifiable"] = c.consecutive & ~((c.slew_distance < self.rot_slew_max) & c.d_rot_phys.isna())
+        col = c["rotator_config"] if "rotator_config" in c.columns else None
+        c["rot_config"] = self._rot_config(c.night.to_numpy(), rotator_config, col)
+        return c
+
+    # ---------------- night floors ---------------- #
+    def _night_floors(
+        self, c: pd.DataFrame
+    ) -> tuple[dict[Hashable, float], dict[Hashable, str], list[Hashable]]:
+        floors: dict[Hashable, float] = {}
+        configs: dict[Hashable, str] = {}
+        too_small: list[Hashable] = []
+        for n, sub in c.groupby("night"):
+            if not sub.keep.any() and len(sub) > self.min_night_points:
+                raise ValueError(
+                    f"night {n!r}: all {len(sub)} visits fail the cuts "
+                    f"({self.lower_cut} <= gap - slew <= {self.upper_cut})"
+                )
+            dd = sub.d[sub.keep & (sub.slew_model <= self.slew_max_for_offset) & (sub.move_type != "dome")]
+            if len(dd) < self.min_night_points:
+                too_small.append(n)
+                floors[n] = 0.0
+            else:
+                floors[n] = estimate_floor(dd.to_numpy(), **self.floor_kw)
+            configs[n] = str(sub.rot_config.mode().iloc[0])
+        return floors, configs, too_small
+
+    def _reference_floor(self, cfg: str) -> float:
+        """Median floor of a configuration (overall median if unknown)."""
+        return self.config_floor_median.get(str(cfg), self.config_floor_median["__all__"])
+
+    def _high_floor(self, n: Hashable) -> bool:
+        excess = self.floors[n] - self._reference_floor(self.night_config[n])
+        return bool(excess > self.max_floor_excess)
+
+    # ---------------- fit ---------------- #
+    def fit(
+        self,
+        df: pd.DataFrame,
+        rotator_config: RotatorConfig = None,
+        exclude_nights: Iterable[Hashable] = (),
+        n_restarts: int = 6,
+        seed: int = 0,
+    ) -> "SlewResidualModel":
+        """Fit to all visits in ``df``.
+
+        To add new data, concatenate it with the old data and fit again
+        (duplicate visit_ids are dropped). Nights with an excessive
+        floor are excluded automatically; ``exclude_nights`` adds more.
+
+        Parameters
+        ----------
+        df
+            Visits (see `classify`), including visit_gap.
+        rotator_config
+            Rotator configuration label(s); see the module docstring.
+        exclude_nights
+            Further nights to leave out of the fit.
+        n_restarts
+            Random restarts per peak fit.
+        seed
+            Random seed.
+
+        Returns
+        -------
+        self : `SlewResidualModel`
+        """
+        df = df.drop_duplicates("visit_id", keep="last")
+        c = self.classify(df, rotator_config)
+
+        # Night floors, and exclusion of nights with excessive floors.
+        self.floors, self.night_config, too_small = self._night_floors(c)
+        self.excluded_nights = too_small
+        ok = [n for n in self.floors if n not in too_small]
+        v = pd.Series({n: self.floors[n] for n in ok}, dtype=float)
+        cfg = pd.Series({n: str(self.night_config[n]) for n in ok}, dtype=str)
+        self.config_floor_median = {str(k): float(v[cfg == k].median()) for k in cfg.unique()}
+        self.config_floor_median["__all__"] = float(v.median())
+        self.auto_excluded_nights = [n for n in ok if self._high_floor(n)]
+        self.user_excluded_nights = list(exclude_nights)
+        drop = set(too_small) | set(self.auto_excluded_nights) | set(self.user_excluded_nights)
+        if self.auto_excluded_nights:
+            LOGGER.info(
+                "Nights excluded automatically (floor > %gs above their config median): %s",
+                self.max_floor_excess,
+                ", ".join(f"{n} ({self.floors[n]:.2f}s)" for n in self.auto_excluded_nights),
+            )
+        c["floor"] = c.night.map(self.floors)
+        c["r"] = c.d - c.floor
+        c["lower"] = np.where(c.move_type == "dome", self.dome_min_residual, self.min_residual)
+        c["used"] = c.keep & c.classifiable & ~c.night.isin(list(drop)) & (c.r >= c.lower)
+        u = c[c.used]
+        self.counts = dict(
+            total=int(len(c)),
+            pass_cuts=int(c.keep.sum()),
+            below_floor=int((c.keep & (c.r < c.lower)).sum()),
+            used=int(len(u)),
+            by_type={str(k): int(val) for k, val in u.move_type.value_counts().items()},
+            rotator_by_config={
+                str(k): int(val) for k, val in u[u.move_type == "rotator"].rot_config.value_counts().items()
+            },
+        )
+
+        # Ordinary moves: weights depend on the slew model time.
+        o = u[u.move_type == "ordinary"]
+        LOGGER.info("Fitting ordinary moves (%d visits)", len(o))
+        k_ord = self.n_peaks["ordinary"] or 3
+        self.ordinary = PeakMixture(k_ord, self.ordinary_weight_degree, self.ordinary_width_trend).fit(
+            o.r.to_numpy(), o.slew_model.to_numpy(), self.min_residual, n_restarts, seed
+        )
+
+        # Rotator-only moves: one fit per configuration.
+        self.rotator = {}
+        ro = u[u.move_type == "rotator"]
+        for rcfg, sub in ro.groupby("rot_config"):
+            if len(sub) < self.min_config_visits:
+                LOGGER.info("Rotator config %r: only %d visits, not fitted", rcfg, len(sub))
+                continue
+            LOGGER.info("Fitting rotator-only moves, config %r (%d visits)", rcfg, len(sub))
+            k = self.n_peaks["rotator"]
+            self.rotator[str(rcfg)] = (
+                PeakMixture(k).fit(sub.r.to_numpy(), None, self.min_residual, n_restarts, seed)
+                if k
+                else fit_best_k(
+                    sub.r.to_numpy(), None, self.min_residual, (1, 2, 3, 4), n_restarts=n_restarts, seed=seed
+                )
+            )
+
+        # Dome-limited moves: weights depend on the azimuth change.
+        dm = u[u.move_type == "dome"]
+        LOGGER.info("Fitting dome moves (%d visits)", len(dm))
+        k = self.n_peaks["dome"]
+        self.dome = (
+            PeakMixture(k, self.dome_weight_degree if k > 1 else 0).fit(
+                dm.r.to_numpy(), dm.d_az.to_numpy(), self.dome_min_residual, n_restarts, seed
+            )
+            if k
+            else fit_best_k(
+                dm.r.to_numpy(),
+                dm.d_az.to_numpy(),
+                self.dome_min_residual,
+                (1, 2, 3),
+                weight_degree=self.dome_weight_degree,
+                n_restarts=n_restarts,
+                seed=seed,
+            )
+        )
+
+        # Filter changes: shrunk per-pair shift plus a shared shape.
+        f = u[u.move_type == "filter"]
+        LOGGER.info("Fitting filter changes (%d visits)", len(f))
+        gmed = float(f.r.median())
+        g = f.groupby("filter_pair").r.agg(["median", "size"])
+        self.filter_global_shift = gmed
+        self.filter_shift = {
+            str(p): float(
+                (row["size"] * row["median"] + self.pair_shrink * gmed) / (row["size"] + self.pair_shrink)
+            )
+            for p, row in g.iterrows()
+        }
+        self.filter_pair_counts = {str(p): int(val) for p, val in g["size"].items()}
+        shift = f.filter_pair.map(self.filter_shift).to_numpy().astype(float)
+        e = f.r.to_numpy() - shift
+        lower = self.min_residual - shift
+        k = self.n_peaks["filter"]
+        self.filter = (
+            PeakMixture(k).fit(e, None, lower, n_restarts, seed)
+            if k
+            else fit_best_k(e, None, lower, (1, 2, 3), n_restarts=n_restarts, seed=seed)
+        )
+
+        self._data = c
+        return self
+
+    # ---------------- offsets ---------------- #
+    def _fitted_floor_nights(self) -> list[Hashable]:
+        bad = set(self.excluded_nights) | set(self.user_excluded_nights) | set(self.auto_excluded_nights)
+        return [n for n in self.floors if n not in bad]
+
+    def offset_distribution(self, rot_config: str | None = None) -> tuple[float, float]:
+        """(mean, std) of the floors of nights used in the fit,
+        optionally only for nights with configuration ``rot_config``.
+        """
+        ns = self._fitted_floor_nights()
+        if rot_config is not None:
+            ns_cfg = [n for n in ns if str(self.night_config[n]) == str(rot_config)]
+            ns = ns_cfg or ns
+        v = np.array([self.floors[n] for n in ns])
+        return float(v.mean()), float(v.std())
+
+    def add_nights(
+        self, df: pd.DataFrame, rotator_config: RotatorConfig = None, replace: bool = False
+    ) -> pd.DataFrame:
+        """Add floors for new nights without refitting the peaks.
+
+        Uses the same floor rule and high-floor exclusion as `fit`,
+        against the configuration medians from the last fit. Nights
+        already in the model are skipped unless ``replace``.
+
+        Parameters
+        ----------
+        df
+            Visits for the new nights, including visit_gap.
+        rotator_config
+            Rotator configuration label(s); see the module docstring.
+        replace
+            Recompute floors of nights already in the model.
+
+        Returns
+        -------
+        added : `pd.DataFrame`
+            One row per added night: floor, configuration, reference
+            floor and status.
+        """
+        c = self.classify(df.drop_duplicates("visit_id", keep="last"), rotator_config)
+        if not replace:
+            c = c[~c.night.isin(list(self.floors))]
+        floors, configs, too_small = self._night_floors(c)
+        rows = []
+        for n in floors:
+            self.floors[n], self.night_config[n] = floors[n], configs[n]
+            for lst in (self.excluded_nights, self.auto_excluded_nights):
+                if n in lst:
+                    lst.remove(n)
+            if n in too_small:
+                self.excluded_nights.append(n)
+                status = "too few visits (floor 0)"
+            elif self._high_floor(n):
+                self.auto_excluded_nights.append(n)
+                status = "excluded: high floor"
+            else:
+                status = "ok"
+            if str(configs[n]) not in self.rotator:
+                status += f"; no rotator-only fit for config {configs[n]!r} yet"
+            rows.append(
+                dict(
+                    night=n,
+                    floor=floors[n],
+                    rot_config=configs[n],
+                    reference_floor=self._reference_floor(configs[n]),
+                    status=status,
+                )
+            )
+        return pd.DataFrame(rows)
+
+    # ---------------- scatter for given visits ---------------- #
+    def _filter_shift(self, pairs: npt.ArrayLike) -> FloatArray:
+        return np.array([self.filter_shift.get(str(p), self.filter_global_shift) for p in np.asarray(pairs)])
+
+    def sample_scatter(
+        self,
+        slew_model: npt.ArrayLike,
+        move_type: npt.ArrayLike,
+        filter_pair: npt.ArrayLike | None = None,
+        rot_config: npt.ArrayLike | None = None,
+        seed: np.random.Generator | int | None = None,
+        d_az: npt.ArrayLike | None = None,
+    ) -> FloatArray:
+        """Draw scatter r = visit_gap - slew_model - night floor.
+
+        Parameters
+        ----------
+        slew_model
+            Slew model times (seconds).
+        move_type
+            One of ``MOVE_TYPES`` per visit (or a single value).
+        filter_pair
+            "prev->new" band pair, for filter changes.
+        rot_config
+            Rotator configuration, for rotator-only moves.
+        seed
+            Random seed or generator.
+        d_az
+            Absolute change in azimuth (deg), for dome moves.
+
+        Returns
+        -------
+        r : `np.ndarray`
+            Scatter (seconds), never below the truncation of its move
+            type (-1 s, or -6 s for dome moves).
+        """
+        rng = np.random.default_rng(seed)
+        s = np.atleast_1d(np.asarray(slew_model, dtype=float))
+        n = len(s)
+        mt = np.broadcast_to(np.asarray(move_type), (n,))
+        fp = np.broadcast_to(np.asarray(filter_pair if filter_pair is not None else ""), (n,))
+        rc = np.broadcast_to(np.asarray(rot_config if rot_config is not None else ""), (n,))
+        az = np.broadcast_to(np.asarray(d_az if d_az is not None else np.nan, dtype=float), (n,))
+        unknown = set(np.unique(mt)) - set(MOVE_TYPES)
+        if unknown:
+            raise ValueError(f"unknown move types: {sorted(unknown)}")
+        r = np.empty(n)
+        m = mt == "ordinary"
+        if m.any():
+            r[m] = self.ordinary.sample(int(m.sum()), s[m], self.min_residual, rng)
+        for cfg in np.unique(rc[mt == "rotator"]):
+            m = (mt == "rotator") & (rc == cfg)
+            if str(cfg) not in self.rotator:
+                raise KeyError(f"no rotator-only fit for configuration {cfg!r}; fitted: {list(self.rotator)}")
+            r[m] = self.rotator[str(cfg)].sample(int(m.sum()), None, self.min_residual, rng)
+        m = mt == "dome"
+        if m.any():
+            if np.isnan(az[m]).any():
+                raise ValueError("dome moves need d_az")
+            r[m] = self.dome.sample(int(m.sum()), az[m], self.dome_min_residual, rng)
+        m = mt == "filter"
+        if m.any():
+            sh = self._filter_shift(fp[m])
+            r[m] = sh + self.filter.sample(int(m.sum()), None, self.min_residual - sh, rng)
+        return r
+
+    def logpdf(
+        self,
+        r: npt.ArrayLike,
+        slew_model: npt.ArrayLike,
+        move_type: npt.ArrayLike,
+        filter_pair: npt.ArrayLike | None = None,
+        rot_config: npt.ArrayLike | None = None,
+        d_az: npt.ArrayLike | None = None,
+    ) -> FloatArray:
+        """Log density of scatter ``r`` (arguments as `sample_scatter`)."""
+        rv = np.atleast_1d(np.asarray(r, dtype=float))
+        n = len(rv)
+        s = np.broadcast_to(np.asarray(slew_model, dtype=float), (n,))
+        mt = np.broadcast_to(np.asarray(move_type), (n,))
+        fp = np.broadcast_to(np.asarray(filter_pair if filter_pair is not None else ""), (n,))
+        rc = np.broadcast_to(np.asarray(rot_config if rot_config is not None else ""), (n,))
+        az = np.broadcast_to(np.asarray(d_az if d_az is not None else np.nan, dtype=float), (n,))
+        out = np.full(n, -np.inf)
+        m = mt == "ordinary"
+        if m.any():
+            out[m] = self.ordinary.logpdf(rv[m], s[m], self.min_residual)
+        for cfg in np.unique(rc[mt == "rotator"]):
+            m = (mt == "rotator") & (rc == cfg)
+            out[m] = self.rotator[str(cfg)].logpdf(rv[m], None, self.min_residual)
+        m = mt == "dome"
+        if m.any():
+            out[m] = self.dome.logpdf(rv[m], az[m], self.dome_min_residual)
+        m = mt == "filter"
+        if m.any():
+            sh = self._filter_shift(fp[m])
+            out[m] = self.filter.logpdf(rv[m] - sh, None, self.min_residual - sh)
+        return out
+
+    def sample(
+        self,
+        df: pd.DataFrame,
+        offset: str | float = "fitted",
+        rotator_config: RotatorConfig = None,
+        what: str = "gap",
+        seed: np.random.Generator | int | None = None,
+    ) -> pd.Series:
+        """Simulate visit gaps (or scatter) for the visits in ``df``.
+
+        Parameters
+        ----------
+        df
+            Visits (see `classify`); visit_gap is not needed.
+        offset
+            Night floor to use: "fitted" (each night's own floor; the
+            configuration mean for nights without one), "mean"
+            (configuration mean), "draw" (one floor per night drawn from
+            the configuration's spread) or a number.
+        rotator_config
+            Rotator configuration label(s); see the module docstring.
+        what
+            "gap" (slew_model + floor + scatter) or "scatter".
+        seed
+            Random seed or generator.
+
+        Returns
+        -------
+        simulated : `pd.Series`
+            Aligned with ``df.index``.
+        """
+        rng = np.random.default_rng(seed)
+        d = df.copy()
+        if "visit_gap" not in d:
+            d["visit_gap"] = d.slew_model
+        c = self.classify(d, rotator_config)
+        r = self.sample_scatter(
+            c.slew_model.to_numpy(),
+            c.move_type.to_numpy(),
+            c.filter_pair.to_numpy(),
+            c.rot_config.to_numpy(),
+            rng,
+            d_az=c.d_az.to_numpy(),
+        )
+        if what == "scatter":
+            return pd.Series(r, index=c.index).reindex(df.index)
+        if what != "gap":
+            raise ValueError("what must be 'gap' or 'scatter'")
+        floor = np.empty(len(c))
+        for n, idx in c.groupby("night").indices.items():
+            cfg = str(c.rot_config.to_numpy()[idx[0]])
+            mean, std = self.offset_distribution(cfg)
+            if isinstance(offset, (int, float)):
+                floor[idx] = offset
+            elif offset == "fitted":
+                has_floor = n in self.floors and n not in self.excluded_nights
+                floor[idx] = self.floors[n] if has_floor else mean
+            elif offset == "mean":
+                floor[idx] = mean
+            elif offset == "draw":
+                floor[idx] = rng.normal(mean, std)
+            else:
+                raise ValueError("offset must be 'fitted', 'mean', 'draw' or a number")
+        gap = c.slew_model.to_numpy() + floor + r
+        return pd.Series(gap, index=c.index).reindex(df.index)
+
+    # ---------------- reporting ---------------- #
+    def summary(self) -> str:
+        """Print and return a text summary of the fitted model."""
+        ct = self.counts
+        lines = [
+            f"visits: {ct['total']} total, {ct['pass_cuts']} pass cuts, "
+            f"{ct['below_floor']} below the truncation, {ct['used']} used",
+            f"  used by move type: {ct['by_type']} | rotator by config: {ct['rotator_by_config']}",
+            f"nights excluded (too few visits, floor 0): {self.excluded_nights}",
+            "  high floor (auto): "
+            + str({n: round(self.floors[n], 2) for n in self.auto_excluded_nights})
+            + f" | by request: {self.user_excluded_nights}",
+            "median floor by config: " + str({k: round(v, 3) for k, v in self.config_floor_median.items()}),
+        ]
+        for cfg in sorted({str(v) for v in self.night_config.values()}):
+            mean, std = self.offset_distribution(cfg)
+            lines.append(f"night floor, config {cfg}: mean {mean:.3f}  std {std:.3f}")
+        o = self.ordinary
+        lines.append(f"ORDINARY ({o.K} peaks): peak locations {np.round(o.peak_locations, 2)}")
+        sq = np.array([4.0, 6.0, 10.0, 30.0, 100.0])
+        for sv, w, sg, ta in zip(sq, o.weights_at(sq), *o.widths_at(sq)):
+            lines.append(
+                f"  slew {sv:5.0f}s: weights {np.round(w, 3)} sigma {np.round(sg, 2)} tau {np.round(ta, 2)}"
+            )
+        lines.append("ROTATOR-ONLY moves:")
+        for cfg, pm in self.rotator.items():
+            lines.append(f"  {cfg} ({pm.K} peaks, n={pm.n_obs}): {pm.describe()}")
+        dm = self.dome
+        lines.append(
+            f"DOME MOVES (|d az| > {self.dome_az_min:g} deg; {dm.K} peaks, n={dm.n_obs}): "
+            f"peak locations {np.round(dm.peak_locations, 2)}"
+        )
+        aq = np.array([35.0, 60.0, 100.0, 150.0])
+        for av, w, sg, ta in zip(aq, dm.weights_at(aq), *dm.widths_at(aq)):
+            lines.append(
+                f"  |d az| {av:5.0f}: weights {np.round(w, 3)} sigma {np.round(sg, 2)} tau {np.round(ta, 2)}"
+            )
+        lines.append(
+            f"FILTER CHANGES (shape: {self.filter.K} peaks, n={self.filter.n_obs}): {self.filter.describe()}"
+        )
+        lines.append(
+            f"  overall median shift {self.filter_global_shift:.2f}s; per pair (shrunk, n): "
+            + ", ".join(
+                f"{p} {val:.1f} ({self.filter_pair_counts[p]})"
+                for p, val in sorted(self.filter_shift.items(), key=lambda kv: kv[1])
+            )
+        )
+        text = "\n".join(lines)
+        print(text)
+        return text
+
+    def plot(self, seed: int = 0) -> "Figure":
+        """Observed vs simulated scatter for each move type (needs the
+        data from `fit`).
+        """
+        import matplotlib.pyplot as plt
+
+        if self._data is None:
+            raise RuntimeError("plot() needs a model fitted in this session")
+        u = self._data[self._data.used]
+        groups = [("ordinary", u[u.move_type == "ordinary"])]
+        groups += [
+            (f"rotator {cfg}", u[(u.move_type == "rotator") & (u.rot_config == cfg)]) for cfg in self.rotator
+        ]
+        groups += [(f"dome (|d az| > {self.dome_az_min:g})", u[u.move_type == "dome"])]
+        groups += [("filter change", u[u.move_type == "filter"])]
+        fig, axes = plt.subplots(1, len(groups), figsize=(4.5 * len(groups), 3.6))
+        bins = np.arange(-7, 30, 0.2)
+        for ax, (name, g) in zip(np.atleast_1d(axes), groups):
+            sim = self.sample_scatter(
+                np.repeat(g.slew_model.to_numpy(), 5),
+                np.repeat(g.move_type.to_numpy(), 5),
+                np.repeat(g.filter_pair.to_numpy(), 5),
+                np.repeat(g.rot_config.to_numpy(), 5),
+                seed,
+                d_az=np.repeat(g.d_az.to_numpy(), 5),
+            )
+            ax.hist(g.r, bins=bins, density=True, color="0.8", label=f"observed (n={len(g)})")
+            ax.hist(sim, bins=bins, density=True, histtype="step", color="C3", lw=1.4, label="model")
+            ax.set_title(name)
+            ax.set_xlabel("gap - slew - night floor [s]")
+            ax.set_yscale("log")
+            ax.legend(fontsize=8)
+            if name.startswith(("rotator", "ordinary", "dome")):
+                ax.set_xlim(-7 if name.startswith("dome") else -1.5, 16)
+        fig.tight_layout()
+        return fig
+
+    # ---------------- save / load ---------------- #
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-serializable representation of the fitted model."""
+        return dict(
+            version=SCHEMA_VERSION,
+            config={k: getattr(self, k) for k in self._CONFIG},
+            floors={str(k): float(v) for k, v in self.floors.items()},
+            night_config={str(k): str(v) for k, v in self.night_config.items()},
+            excluded_nights=[str(n) for n in self.excluded_nights],
+            auto_excluded_nights=[str(n) for n in self.auto_excluded_nights],
+            user_excluded_nights=[str(n) for n in self.user_excluded_nights],
+            config_floor_median=self.config_floor_median,
+            ordinary=self.ordinary.to_dict(),
+            rotator={k: v.to_dict() for k, v in self.rotator.items()},
+            dome=self.dome.to_dict(),
+            filter=self.filter.to_dict(),
+            filter_shift=self.filter_shift,
+            filter_global_shift=self.filter_global_shift,
+            filter_pair_counts=self.filter_pair_counts,
+            counts=self.counts,
+        )
+
+    def save(self, path: str | Path) -> None:
+        """Save the fitted model to a JSON file."""
+        with open(path, "w") as fh:
+            json.dump(self.to_dict(), fh, indent=1)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "SlewResidualModel":
+        """Rebuild a fitted model from `to_dict` output."""
+        if d.get("version", 0) < SCHEMA_VERSION:
+            raise ValueError(f"model file version {d.get('version')} is older than {SCHEMA_VERSION}; refit")
+        m = cls(**d["config"])
+
+        def key(k: str) -> Hashable:
+            # Restore numeric night labels where possible.
+            try:
+                v = float(k)
+            except ValueError:
+                return k
+            return int(v) if v.is_integer() else v
+
+        m.floors = {key(k): v for k, v in d["floors"].items()}
+        m.night_config = {key(k): v for k, v in d["night_config"].items()}
+        m.excluded_nights = [key(k) for k in d["excluded_nights"]]
+        m.auto_excluded_nights = [key(k) for k in d["auto_excluded_nights"]]
+        m.user_excluded_nights = [key(k) for k in d["user_excluded_nights"]]
+        m.config_floor_median = d["config_floor_median"]
+        m.ordinary = PeakMixture.from_dict(d["ordinary"])
+        m.rotator = {k: PeakMixture.from_dict(v) for k, v in d["rotator"].items()}
+        m.dome = PeakMixture.from_dict(d["dome"])
+        m.filter = PeakMixture.from_dict(d["filter"])
+        m.filter_shift = d["filter_shift"]
+        m.filter_global_shift = d["filter_global_shift"]
+        m.filter_pair_counts = d["filter_pair_counts"]
+        m.counts = d["counts"]
+        return m
+
+    @classmethod
+    def load(cls, path: str | Path) -> "SlewResidualModel":
+        """Load a model saved with `save`. Loaded models can sample,
+        evaluate and summarize; `plot` needs a model fitted in this
+        session.
+        """
+        with open(path) as fh:
+            return cls.from_dict(json.load(fh))
