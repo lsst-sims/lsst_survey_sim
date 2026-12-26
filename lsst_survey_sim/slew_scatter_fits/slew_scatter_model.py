@@ -760,7 +760,7 @@ class SlewResidualModel:
             else:
                 raise ValueError("offset must be 'fitted', 'mean', 'draw' or a number")
         if fallback:
-            LOGGER.info(
+            LOGGER.debug(
                 "No fitted floor for nights %s; using the mean floor of fitted nights "
                 "with the same configuration.",
                 ", ".join(fallback),
