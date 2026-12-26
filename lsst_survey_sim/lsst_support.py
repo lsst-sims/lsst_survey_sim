@@ -27,6 +27,8 @@ from rubin_scheduler.site_models import (
 )
 from rubin_scheduler.utils import DEFAULT_NSIDE, SURVEY_START_MJD, Site
 
+from lsst_survey_sim.slew_scatter_fits import load_slew_scatter_model
+
 """Module supporting the configuration of simulation inputs."""
 
 __all__ = [
@@ -39,6 +41,7 @@ __all__ = [
     "setup_observatory_summit",
     "setup_observatory_simulation",
     "SlewScatter",
+    "SlewScatterSimple",
     "save_opsim",
 ]
 
@@ -718,7 +721,7 @@ def setup_observatory_summit(
                 f"Setting up summit observatory with altitude_maxspeed {tma_performance['altitude_maxspeed']}"
             )
         except KeyError:
-            LOGGER.info("EFD not accessible. Using default summit-20.")
+            LOGGER.info("EFD not accessible. Will fall back to CURRENT_TMA_DEFAULT.")
             time_setup = None
     # "summit-20 TMA" - but this is a label from the summit, not 20% in all
     else:
@@ -743,7 +746,7 @@ def setup_observatory_simulation(
     cloud_db: str | None = None,
     too_server: SimTargetooServer | None = None,
 ) -> ModelObservatory:
-    """Configure a `summit-10` model observatory.
+    """Configure a 20% TMA model observatory.
     This approximates average summit performance at present.
 
     Parameters
@@ -813,6 +816,75 @@ def setup_observatory_simulation(
 
 
 class SlewScatter:
+    """Callable to return some scatter for the slew, using
+    the fits from `lsst_survey_sim.slew_scatter_fits.slew_scatter_model`.
+
+    Parameters
+    ----------
+    min_visit_gap
+        The minimum visit gap allowable. This should be at least the readtime.
+    """
+
+    def __init__(self, min_visit_gap: float = 3.07) -> None:
+        self.min_visit_gap = min_visit_gap
+        self.model = load_slew_scatter_model()
+        self.prev_obs = ObservationArray(n=0)
+
+    def __call__(self, obs: ObservationArray | None = None) -> float:
+        """Return a randomized offset for the visit overhead.
+
+        Parameters
+        ----------
+        obs
+            The observation to be acquired.
+
+        Returns
+        -------
+        offset : `float`
+            Random offset (seconds).
+        """
+        df = pd.DataFrame(np.concatenate([self.prev_obs, obs]))
+        # The slew model fit code uses different column names ..
+        df = df.rename(
+            {
+                "slewtime": "slew_model",
+                "slewdist": "slew_distance",
+                "mjd": "obs_start_mjd",
+                "dec": "s_dec",
+                "alt": "altitude",
+                "az": "azimuth",
+                "rotSkyPos": "sky_rotation",
+                "rotTelPos": "physical_rotator_angle",
+            },
+            axis=1,
+        )
+        day_obs = pd.Series(
+            rn_dayobs.mjd_to_day_obs_array(df["obs_start_mjd"]), index=df.index, name="day_obs"
+        )
+        visit_id = pd.Series(np.arange(0, len(df)), index=df.index, name="visit_id")
+        df = pd.merge(df, pd.DataFrame([day_obs, visit_id]).T, left_index=True, right_index=True)
+
+        # There are some other options possible to set here,
+        # but 'fitted' will use the fitted model where available and a mean
+        # of the last configuration when not (which is generally what we want).
+        # 'gap' indicates that it will return the gap, not the 'scatter' alone.
+        # While not obvious, there is a slightly better match when using
+        # gap and then subtracting off the model, so this is what I've done.
+        model_scatter = self.model.sample(df, offset="fitted", what="gap")
+
+        # Check that we haven't gone below our minimum:
+        scattered_gap: float = np.maximum(model_scatter.values[-1], self.min_visit_gap)
+
+        # Pull out just the scatter
+        slew_scatter: float = scattered_gap - obs["slewtime"][0]
+
+        # Save this observation for the next slew.
+        self.prev_obs = obs
+
+        return slew_scatter
+
+
+class SlewScatterSimple:
     """Callable to return some scatter for the slew.
 
     Attempts to match the general scale of the scatter observed
@@ -842,7 +914,7 @@ class SlewScatter:
         self.rng = np.random.default_rng(seed)
         self.slew_scale = slew_scale
 
-    def __call__(self, obs=None) -> float:
+    def __call__(self, obs: ObservationArray | None = None) -> float:
         """Return a randomized offset for the visit overhead.
 
         Parameters
