@@ -819,6 +819,10 @@ class SlewScatter:
     """Callable to return some scatter for the slew, using
     the fits from `lsst_survey_sim.slew_scatter_fits.slew_scatter_model`.
 
+    Parameters
+    ----------
+    min_visit_gap
+        The minimum visit gap allowable. This should be at least the readtime.
     """
 
     def __init__(self, min_visit_gap: float = 3.07) -> None:
@@ -846,6 +850,7 @@ class SlewScatter:
                 "slewtime": "slew_model",
                 "slewdist": "slew_distance",
                 "mjd": "obs_start_mjd",
+                "dec": "s_dec",
                 "alt": "altitude",
                 "az": "azimuth",
                 "rotSkyPos": "sky_rotation",
@@ -859,17 +864,22 @@ class SlewScatter:
         visit_id = pd.Series(np.arange(0, len(df)), index=df.index, name="visit_id")
         df = pd.merge(df, pd.DataFrame([day_obs, visit_id]).T, left_index=True, right_index=True)
 
-        scattered_gap = self.model.sample(df, offset="fitted", what="gap")
+        # There are some other options possible to set here,
+        # but 'fitted' will use the fitted model where available and a mean
+        # of the last configuration when not (which is generally what we want).
+        # 'gap' indicates that it will return the gap, not the 'scatter' alone.
+        # While not obvious, there is a slightly better match when using
+        # gap and then subtracting off the model, so this is what I've done.
+        model_scatter = self.model.sample(df, offset="fitted", what="gap")
 
-        # Save this observation for the next gap.
-        self.prev_obs = obs
+        # Check that we haven't gone below our minimum:
+        scattered_gap: float = np.maximum(model_scatter.values[-1], self.min_visit_gap)
 
         # Pull out just the scatter
-        slew_scatter: float = scattered_gap.values[-1] - obs["slewtime"][0]
+        slew_scatter: float = scattered_gap - obs["slewtime"][0]
 
-        # Ensure the scatter hasn't reduced the visit gap below the minimum.
-        if slew_scatter + obs["slewtime"][0] < self.min_visit_gap:
-            slew_scatter = self.min_visit_gap - obs["slewtime"][0]
+        # Save this observation for the next slew.
+        self.prev_obs = obs
 
         return slew_scatter
 
