@@ -51,10 +51,10 @@ class TestSlewScatterFits(unittest.TestCase):
 
     def test_unknown_night_uses_mean(self) -> None:
         model = load_slew_scatter_model()
-        visits = self._night(20270101)
-        with self.assertLogs("lsst_survey_sim.slew_scatter_fits", level="INFO") as logs:
+        visits = self._night(20370101)
+        with self.assertLogs("lsst_survey_sim.slew_scatter_fits", level="DEBUG") as logs:
             gaps = model.sample(visits, offset="fitted", seed=4)
-        self.assertTrue(any("No fitted floor for nights 20270101" in m for m in logs.output))
+        self.assertTrue(any("No fitted floor for nights 20370101" in m for m in logs.output))
         mean_gaps = model.sample(visits, offset="mean", seed=4)
         np.testing.assert_allclose(gaps, mean_gaps)
 
