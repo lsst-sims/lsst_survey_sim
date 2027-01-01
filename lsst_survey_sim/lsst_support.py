@@ -104,12 +104,14 @@ def set_sim_flags(day_obs: int, sim_nights: int) -> dict:
         real_downtime = False
         add_clouds = False
         downtime_start = day_obs
+        add_sim_toos = False
     else:
         # Multiple nights, probably want downtime and clouds.
         add_downtime = True
         real_downtime = True
         add_clouds = True
         downtime_start = day_obs
+        add_sim_toos = True
     # But -- beyond those, if we are running in the PAST,
     # we will want to use the real on-sky time for the FBS visits.
     # This means adding downtime, using the real-downtime,
@@ -134,6 +136,7 @@ def set_sim_flags(day_obs: int, sim_nights: int) -> dict:
         "add_downtime": add_downtime,
         "real_downtime": real_downtime,
         "add_clouds": add_clouds,
+        "add_sim_toos": add_sim_toos,
     }
     return sim_flags
 

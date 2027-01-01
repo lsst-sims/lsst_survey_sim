@@ -540,20 +540,15 @@ def fetch_previous_visits(
     return visits
 
 
-def fetch_too_events(t_start: Time, t_end: Time, site: str = "base") -> list[TargetoO] | None:
+def fetch_too_events(t_start: Time, t_end: Time, too_client: InfluxDBClient) -> list[TargetoO] | None:
     """Fetch ToO triggers from EFD and convert to TargetoO events.
-
-    For success, this requires access to `base`.
-    (i.e. summit VPN or running on base-lsp.lsst.codes).
-    TODO - Angelo is/has? added lsst.scimma to usdf too, check and upate.
 
     Parameters
     ----------
     t_start, t_end
         Time period to check the EFD for too_alerts.
-    site
-        The name of the EFD to check for alerts.
-        Default is `base`, but `summit` may be valid.
+    too_client
+        The InfluxDBClient to use to connect to the lsst.scimma database.
 
     Returns
     -------
@@ -573,14 +568,6 @@ def fetch_too_events(t_start: Time, t_end: Time, site: str = "base") -> list[Tar
     returned too values (such as updating the 'event_duration'),
     only the list (not the SimTargetooServer) is returned here.
     """
-    too_client = InfluxQueryClient(site, db_name="lsst.scimma")
-
-    # Do we have a usable connection to this EFD?
-    topics = too_client.get_topics()
-    if len(topics) == 0:
-        LOGGER.error(f"No connection to {site} efd for alerts")
-        return None
-
     alerts = too_client.select_time_series("lsst.scimma.too_alert", "*", t_start, t_end)
     if len(alerts) > 0:
         # Find columns with reward_maskXXX and sort them in order
@@ -619,7 +606,7 @@ def fetch_too_events(t_start: Time, t_end: Time, site: str = "base") -> list[Tar
         toos = alerts.apply(_alert_to_too, axis=1)
         toos = [too for too in toos if too is not None]
     else:
-        LOGGER.info(f"No alerts found at {site} efd")
+        LOGGER.info(f"No alerts found at {too_client}")
         toos = None
     return toos
 
@@ -653,8 +640,11 @@ def setup_scheduler(
     too_server
         A `SimTargetooServer` wrapping a list of TargetoO
         (target of opportunity) events.
-        This is needed for setting up obs_wanted for the ToO surveys.
-        If None, scheduler will be activated without any ToO knowledge.
+        This is needed so that the scheduler ToO surveys know about
+        previous ToOs and can appropriate set obs_wanted.
+        The too_server must still be passed to the model observatory
+        to provide event triggers in the future.
+        If None, scheduler will be activated without any prior ToO knowledge.
     band_scheduler
         The BandScheduler to determine current mounted filters.
         This is needed for setting up obs_wanted for the ToO surveys.
