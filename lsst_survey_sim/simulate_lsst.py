@@ -20,7 +20,7 @@ import rubin_nights.rubin_sim_addons as rn_sim
 import yaml
 from astroplan import Observer
 from astropy.time import Time, TimeDelta
-from httpx2 import HTTPStatusError
+from httpx2 import HTTPStatusError, RequestError
 from rubin_nights import augment_visits, connections
 from rubin_nights.consdb_query import ConsDbFastAPI, ConsDbTap
 from rubin_nights.influx_query import InfluxQueryClient
@@ -84,6 +84,9 @@ def _get_endpoints(tokenfile: str | None, site: str) -> dict:
         endpoints = connections.get_clients(tokenfile=tokenfile, site=site)
     except HTTPStatusError:
         # This means contact with repertoire didn't work.
+        consdb_only = True
+        LOGGER.exception("Could not contact repertoire for EFD creds.")
+    except RequestError:
         consdb_only = True
         LOGGER.exception("Could not contact repertoire for EFD creds.")
     except ValueError:
