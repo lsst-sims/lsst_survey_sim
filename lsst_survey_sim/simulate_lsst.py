@@ -71,7 +71,7 @@ CONFIG_SCRIPT_BACKUP = {
     "auxtel": "Scheduler/feature_scheduler/auxtel/fbs_spec_flex_survey.py",
 }
 
-SCIENCE_PROGRAMS = ["BLOCK-407", "BLOCK-408", "BLOCK-416", "BLOCK-417", "BLOCK-419", "BLOCK-421", "BLOCK-430"]
+SCIENCE_PROGRAMS = ("BLOCK-407", "BLOCK-408", "BLOCK-416", "BLOCK-417", "BLOCK-419", "BLOCK-421", "BLOCK-430")
 """Science_program values to include for the default LSST survey visits.
 """
 
@@ -363,6 +363,106 @@ def parse_config_yaml(
     return {"config_script_path": config_script_path, "config_ddf_script_path": config_ddf_script_path}
 
 
+def _build_previous_visits_query(
+    day_obs: int,
+    min_day_obs: int = 20260629,
+    science_programs: tuple[str] | None = None,
+) -> str:
+    """Just a convenience function to move this big string out of the way."""
+    if science_programs is None:
+        science_programs = SCIENCE_PROGRAMS
+    # Just be sure we weren't handed a list, which will make sql unhappy.
+    if isinstance(science_programs, list):
+        science_programs = tuple(science_programs)
+    LOGGER.info(f"Querying for visits in programs {science_programs}")
+
+    visit1_cols = [
+        "visit_id",
+        "day_obs",
+        "seq_num",
+        "obs_start",
+        "obs_start_mjd",
+        "obs_end",
+        "obs_end_mjd",
+        "exp_midpt",
+        "exp_midpt_mjd",
+        "s_ra",
+        "s_dec",
+        "sky_rotation",
+        "band",
+        "altitude",
+        "azimuth",
+        "exp_time",
+        "shut_time",
+        "dark_time",
+        "exposure_name",
+        "group_id",
+        "img_type",
+        "target_name",
+        "observation_reason",
+        "science_program",
+        "scheduler_note",
+        "can_see_sky",
+        "vignette",
+        "vignette_min",
+        "airmass",
+        "zenith_distance",
+        "focus_z",
+        "dimm_seeing",
+        "wind_dir",
+        "wind_speed",
+        "humidity",
+        "air_temp",
+    ]
+    vcols = " ".join([f"v.{col}," for col in visit1_cols]).rstrip(",")
+    visit1_quicklook_cols = [
+        "visit_id",
+        "physical_rotator_angle",
+        "astrom_dec",
+        "astrom_ra",
+        "astrom_sky_rotation",
+        "astrom_offset_mean_median",
+        "aos_fwhm",
+        "donut_blur_fwhm",
+        "psf_area_median",
+        "psf_sigma_median",
+        "psf_sigma_95",
+        "psf_sigma_05",
+        "psf_ixx_median",
+        "psf_ixy_median",
+        "psf_iyy_median",
+        "guider_l0",
+        "guider_total_seeing",
+        "guider_psf_fwhm",
+        "guider_free_seeing",
+        "guider_ground_layer_seeing",
+        "guider_mid_layer_seeing",
+        "ringss_seeing",
+        "seeing_zenith_500nm_median",
+        "high_snr_source_count_median",
+        "low_snr_source_count_median",
+        "n_psf_star_median",
+        "eff_time_median",
+        "eff_time_zero_point_scale_median",
+        "last_correction_visit_id",
+        "pixel_scale_median",
+        "sky_bg_median",
+        "sky_noise_median",
+        "zero_point_median",
+        "stats_mag_lim_median",
+    ]
+    qcols = " ".join([f"q.{col}," for col in visit1_quicklook_cols]).rstrip(",")
+
+    query = (
+        f"select {vcols}, {qcols} from cdb_lsstcam.visit1 as v, "
+        f"cdb_lsstcam.visit1_quicklook as q "
+        f"where v.visit_id = q.visit_id and "
+        f"v.day_obs >= {min_day_obs} and v.day_obs < {day_obs} and "
+        f"v.science_program in {science_programs}"
+    )
+    return query
+
+
 def fetch_previous_visits(
     day_obs: int,
     min_day_obs: int = 20260629,
@@ -370,7 +470,7 @@ def fetch_previous_visits(
     site: str = "usdf",
     convert_to_opsim: bool = True,
     fetch_with_tap: bool = True,
-    science_programs: list[str] | None = None,
+    science_programs: tuple[str] | None = None,
 ) -> pd.DataFrame | None:
     """Fetch relevant visits from the Consdb.
 
@@ -414,18 +514,7 @@ def fetch_previous_visits(
 
     t0 = time.time()
     instrument = "lsstcam"
-    query = (
-        f"select v.*, q.* from cdb_{instrument}.visit1 as v "
-        f"left join cdb_{instrument}.visit1_quicklook as q "
-        f"on v.visit_id = q.visit_id "
-        f"where v.img_type = 'science' "
-        f"and v.day_obs >= {min_day_obs} and v.day_obs < {day_obs} "
-    )
-    if science_programs is None:
-        science_programs = SCIENCE_PROGRAMS
-    program_constraint = "or ".join([f"v.science_program = '{program}' " for program in science_programs])
-    query = query + f" and ({program_constraint})"
-    LOGGER.info(f"Querying for visits in programs {science_programs}")
+    query = _build_previous_visits_query(day_obs, min_day_obs, science_programs)
     visits = consdb.query(query)
     LOGGER.info(f"Fetched {len(visits)} visits.")
     t1 = time.time()
