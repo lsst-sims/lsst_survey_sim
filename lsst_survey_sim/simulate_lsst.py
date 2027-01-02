@@ -1,5 +1,4 @@
 import argparse
-import functools
 import logging
 import os
 import pickle
@@ -76,11 +75,17 @@ SCIENCE_PROGRAMS = ("BLOCK-407", "BLOCK-408", "BLOCK-416", "BLOCK-417", "BLOCK-4
 """
 
 
-@functools.cache
+# Endpoints already set up by `_get_endpoints`, for each site.
+_ENDPOINTS_CACHE: dict[str, dict] = {}
+
+
 def _get_endpoints(tokenfile: str | None, site: str) -> dict:
+    # Cache on the site only - the tokenfile is not checked.
+    if site in _ENDPOINTS_CACHE:
+        return _ENDPOINTS_CACHE[site]
+
     consdb_only = False
     try:
-        # Cache connection endpoints
         endpoints = connections.get_clients(tokenfile=tokenfile, site=site)
     except HTTPStatusError:
         # This means contact with repertoire didn't work.
@@ -103,6 +108,7 @@ def _get_endpoints(tokenfile: str | None, site: str) -> dict:
         endpoints["consdb_tap"] = ConsDbTap(
             API_ENDPOINTS[site], auth_token=connections.get_access_token(tokenfile)
         )
+    _ENDPOINTS_CACHE[site] = endpoints
     return endpoints
 
 
@@ -115,12 +121,15 @@ def get_endpoints(tokenfile: str | None = None, site: str = "usdf", force_refres
     tokenfile
         Path to the RSP tokenfile.
         See also `rubin_nights.connections.get_access_token`.
-        Default None will use `ACCESS_TOKEN` environment variable.
+        Default None will use `ACCESS_TOKEN` environment variable
+        or fall back to $HOME/.lsst/usdf_rsp.
     site
         The site (`usdf`, `usdf-dev`, `summit` ..) location at
         which to query services. Must match tokenfile origin.
     force_refresh
         If True, force a refresh of the cached endpoints.
+        The endpoints are cached for each site, whatever the tokenfile,
+        so this is needed to change to a different tokenfile.
 
     Returns
     -------
@@ -128,7 +137,7 @@ def get_endpoints(tokenfile: str | None = None, site: str = "usdf", force_refres
         The cached endpoints to data services.
     """
     if force_refresh:
-        _get_endpoints.cache_clear()
+        _ENDPOINTS_CACHE.clear()
     return _get_endpoints(tokenfile, site)
 
 
