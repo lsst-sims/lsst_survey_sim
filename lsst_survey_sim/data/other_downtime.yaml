@@ -1,0 +1,20 @@
+# Other known downtime, such as weather or one-off outages, read by
+# lsst_survey_sim.lsst_support.survey_times. Planned maintenance goes in
+# planned_downtime.yaml.
+#
+# Each period runs from noon UTC on `start` to noon UTC on `end`, both
+# day_obs values (YYYYMMDD), so `end` is the first night back on sky.
+# `reason` is a note for people and is not used in the simulation.
+#
+# To add a period, copy an entry and edit it. To leave one out, comment
+# it out. The order does not matter and periods can overlap, including
+# with planned downtime.
+
+# Upcoming known weather events or ongoing faults could be added here
+# to improve prenight simulations.
+
+other_downtime:
+
+  - start: 20260715
+    end: 20261027
+    reason: 2026 major storm

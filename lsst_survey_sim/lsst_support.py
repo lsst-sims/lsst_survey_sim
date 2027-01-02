@@ -1,12 +1,14 @@
 import logging
 import sqlite3
 import warnings
+from importlib import resources
 
 import astropy
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
 import rubin_nights.dayobs_utils as rn_dayobs
+import yaml
 from astropy.time import Time, TimeDelta
 from erfa import ErfaWarning
 from rubin_nights import observatory_status
@@ -62,6 +64,10 @@ CURRENT_TMA_DEFAULT = {
     "settle_time": EXPECTED_WAIT_SETTLE,
 }
 OVERHEAD_SCATTER_SCALE = 1.75
+
+# Number of nights from the survey start which sets how the probability of
+# short faults falls with time. This is 11.2 years.
+FAULT_DECLINE_NIGHTS = 4087
 
 
 def set_sim_flags(day_obs: int, sim_nights: int) -> dict:
@@ -167,6 +173,56 @@ def survey_footprint(
     return footprint_arrays
 
 
+def _load_downtime(filename: str | None, name: str) -> pd.DataFrame:
+    """Read (full-night) downtime periods from a YAML file.
+
+    Parameters
+    ----------
+    filename
+        Path to the YAML file. If None, fallsback to ``data/<name>.yaml``.
+    name
+        If filename is None, reads ``data/<name>.yaml`` from this package.
+        The name must be specified as it also describes the contents of the
+        yaml file and will be checked against the contents.
+
+    Returns
+    -------
+    planned_downtime : `pd.DataFrame`
+        One row per period, in the order of the file, with columns
+        `start` and `end` (integer day_obs), `reason`, and `start_mjd`
+        and `end_mjd` (noon UTC at the start of each day_obs).
+
+    Raises
+    ------
+    ValueError
+        Raised if a period is not a valid pair of day_obs values, or
+        does not end after it starts.
+    """
+    if filename is None:
+        text = resources.files("lsst_survey_sim").joinpath("data", f"{name}.yaml").read_text("utf-8")
+    else:
+        with open(filename, encoding="utf-8") as f:
+            text = f.read()
+    contents = yaml.safe_load(text)
+    # Check that we read the correct yaml file.
+    if not isinstance(contents, dict) or name not in contents:
+        raise ValueError(f"The downtime file needs a '{name}' list.")
+
+    rows = []
+    # An empty list in the YAML file is read as None.
+    for period in contents[name] or []:
+        try:
+            start, end = period["start"], period["end"]
+            start_mjd = rn_dayobs.day_obs_to_time(start).mjd
+            end_mjd = rn_dayobs.day_obs_to_time(end).mjd
+        except (KeyError, TypeError, ValueError) as e:
+            raise ValueError(f"Each {name} period needs 'start' and 'end' as YYYYMMDD: {period}") from e
+        if end_mjd <= start_mjd:
+            raise ValueError(f"Each {name} period must end after it starts: {period}")
+        rows.append((start, end, period.get("reason", ""), start_mjd, end_mjd))
+    return pd.DataFrame(rows, columns=["start", "end", "reason", "start_mjd", "end_mjd"])
+
+
 def survey_times(
     downtime_start_day_obs: int,
     new_downtime_ndays: float = 365.0 * 11.2,
@@ -177,6 +233,13 @@ def survey_times(
     real_downtime: bool = False,
     visits: pd.DataFrame | None = None,
     survey_start_mjd: float = SURVEY_START_MJD,
+    planned_downtime_file: str | None = None,
+    other_downtime_file: str | None = None,
+    add_planned_downtime: bool = True,
+    add_other_downtime: bool = True,
+    add_engineering_downtime: bool = True,
+    add_unscheduled_downtime: bool = True,
+    add_fault_downtime: bool = True,
 ) -> dict:
     """Set up basic LSST survey conditions.
 
@@ -235,7 +298,29 @@ def survey_times(
     survey_start_mjd
         The nominal start of the survey.
         Used for standard Scheduled and UnscheduledMoreY1 downtimes
-        that extend after new_downtime_ndays.
+        that extend after new_downtime_ndays, and for the probability of
+        short faults, which falls with time since the survey start.
+    planned_downtime_file
+        Path to a YAML file of planned maintenance periods, used if
+        add_planned_downtime is True. If None, uses the file in this
+        package, ``data/planned_downtime.yaml``.
+    other_downtime_file
+        Path to a YAML file of other known downtime, such as weather,
+        used if add_other_downtime is True. If None, uses the file in
+        this package, ``data/other_downtime.yaml``.
+    add_planned_downtime
+        Include the planned maintenance shutdowns.
+        This and the other flags for each type of downtime only apply
+        if add_downtime is True.
+    add_other_downtime
+        Include other known downtime, such as weather.
+    add_engineering_downtime
+        Include the regular engineering nights and part-nights.
+    add_unscheduled_downtime
+        Include the unplanned long (whole night) downtime from
+        `rubin_scheduler.site_models.UnscheduledDowntimeData`.
+    add_fault_downtime
+        Include the unplanned short faults within each night.
 
     Returns
     -------
@@ -314,140 +399,132 @@ def survey_times(
     # Generate simulated downtime
     if add_downtime:
 
-        # Placeholder if we want to put in known upcoming weather
-        # problems for simulations (or scheduled maintenance)
+        # Planned maintenance shutdowns, and other known downtime
+        # such as weather.
         # Note that it's ok for these to start earlier than `count_start`
-        plan_down_starts: list[Time] = [
-            Time("2026-03-04T12:00:00", scale="utc"),
-            Time("2026-04-15T12:00:00", scale="utc"),
-            # Time("2026-07-15T12:00:00", scale="utc"),  # major storm
-            Time("2026-08-18T12:00:00", scale="utc"),  # ~ August shutdown
-            Time("2027-06-10T12:00:00", scale="utc"),  # y2
-            Time("2028-06-28T12:00:00", scale="utc"),  # y3
-            Time("2029-06-19T12:00:00", scale="utc"),  # y4 - 3 + 8 wk
-            Time("2030-07-03T12:00:00", scale="utc"),  # y5
-            Time("2031-07-24T12:00:00", scale="utc"),  # y6
-            Time("2032-06-15T12:00:00", scale="utc"),  # y7
-            Time("2033-06-03T12:00:00", scale="utc"),  # y8 - 3 + 8 wk
-            Time("2034-07-20T12:00:00", scale="utc"),  # y9
-            Time("2035-06-12T12:00:00", scale="utc"),  # y10
-            Time("2036-06-29T12:00:00", scale="utc"),  # y11
-            Time("2037-07-18T12:00:00", scale="utc"),  # y12
-        ]
-        plan_down_ends: list[Time] = [
-            Time("2026-03-05T12:00:00", scale="utc"),
-            Time("2026-04-17T12:00:00", scale="utc"),
-            # Time("2026-08-19T12:00:00", scale="utc"),  # major storm
-            Time("2026-09-08T12:00:00", scale="utc"),  # ~ August shutdown
-            Time("2027-07-01T12:00:00", scale="utc"),  # y2
-            Time("2028-07-19T12:00:00", scale="utc"),  # y3
-            Time("2029-08-28T12:00:00", scale="utc"),  # y4 - 3 + 8 wk
-            Time("2030-07-24T12:00:00", scale="utc"),
-            Time("2031-08-14T12:00:00", scale="utc"),
-            Time("2032-07-06T12:00:00", scale="utc"),
-            Time("2033-08-19T12:00:00", scale="utc"),
-            Time("2034-08-10T12:00:00", scale="utc"),
-            Time("2035-07-03T12:00:00", scale="utc"),
-            Time("2036-07-20T12:00:00", scale="utc"),
-            Time("2037-08-08T12:00:00", scale="utc"),
-        ]
+        known_periods: list[tuple[float, float]] = []
+        if add_planned_downtime:
+            planned_downtime = _load_downtime(planned_downtime_file, "planned_downtime")
+            known_periods += zip(planned_downtime["start_mjd"], planned_downtime["end_mjd"])
+        if add_other_downtime:
+            other_downtime = _load_downtime(other_downtime_file, "other_downtime")
+            known_periods += zip(other_downtime["start_mjd"], other_downtime["end_mjd"])
 
-        # Remove these planned downtime periods.
-        for ws, we in zip(plan_down_starts, plan_down_ends):
-            # because later we want to count time PER NIGHT,
-            # these are refactored to have start/end values on each night
-            d_starts = np.arange(ws.mjd, we.mjd - 1, 1)
-            d_ends = np.arange(ws.mjd + 1, we.mjd, 1)
+        # Convert to nightly downtime values, because later we
+        # want to count the time per night.
+        for ws, we in known_periods:
+            d_starts = np.arange(ws, we, 1)
+            d_ends = d_starts + 1
             down_starts = np.concatenate([down_starts, d_starts])
             down_ends = np.concatenate([down_ends, d_ends])
 
-        # Add engineering time -
-        # first half of Tuesday and Thursday every week for 6 months
-        dates = pd.date_range(
-            start=pd.Timestamp(downtime_start.iso),
-            end=pd.Timestamp(downtime_start.iso) + pd.DateOffset(months=6),
-            freq="D",
-        )
-        # Filter for Tuesdays (1) and Thursdays (3)
-        eng_nights = dates[dates.weekday.isin([1, 3])]
-        eng_night_starts = Time(eng_nights).mjd
-        eng_night_ends = Time(Time(eng_nights).mjd + 0.7, format="mjd").mjd
-        down_starts = np.concatenate([down_starts, eng_night_starts])
-        down_ends = np.concatenate([down_ends, eng_night_ends])
-        # But add some extra nights in case of weather
-        # (should reprogram in sims as a survey to handle rescheduling)
-        eng_nights = dates[dates.weekday.isin([4])]
-        eng_night_starts = Time(eng_nights).mjd
-        eng_night_ends = Time(Time(eng_nights).mjd + 0.6, format="mjd").mjd
-        down_starts = np.concatenate([down_starts, eng_night_starts])
-        down_ends = np.concatenate([down_ends, eng_night_ends])
+        if add_engineering_downtime:
+            # Add engineering time -
+            # first half of Tuesday and Thursday every week from
+            # 20260629 to 20270301 (roughly - extended due to storm),
+            # leaving out any nights before downtime_start.
+            # There are no dates if downtime_start is after the end.
+            eng_start = max(downtime_start, rn_dayobs.day_obs_to_time(20260629))
+            eng_end = rn_dayobs.day_obs_to_time(20270301)
+            dates = pd.date_range(
+                start=pd.Timestamp(eng_start.iso),
+                end=pd.Timestamp(eng_end.iso),
+                freq="D",
+            )
+            # Filter for Tuesdays (1) and Thursdays (3)
+            eng_nights = dates[dates.weekday.isin([1, 3])]
+            eng_night_starts = Time(eng_nights.to_numpy(), format="datetime64").mjd
+            eng_night_ends = eng_night_starts + 0.7
+            down_starts = np.concatenate([down_starts, eng_night_starts])
+            down_ends = np.concatenate([down_ends, eng_night_ends])
+            # But add some extra nights in case of weather
+            # (should reprogram in sims as a survey to handle rescheduling)
+            eng_nights = dates[dates.weekday.isin([4])]
+            eng_night_starts = Time(eng_nights.to_numpy(), format="datetime64").mjd
+            eng_night_ends = eng_night_starts + 0.6
+            down_starts = np.concatenate([down_starts, eng_night_starts])
+            down_ends = np.concatenate([down_ends, eng_night_ends])
 
-        # Add long-term engineering time - 1 night every 25 nights
-        eng_nights = np.arange(downtime_start.mjd, survey_end.mjd, 25)
-        down_starts = np.concatenate([down_starts, eng_nights])
-        down_ends = np.concatenate([down_ends, eng_nights + 0.99])
+            # Add long-term engineering time - 1 night every 25 nights,
+            # counted from the end of the part-nights above, so that they
+            # are the same nights whatever the downtime_start.
+            eng_nights = np.arange(eng_end.mjd + 1, survey_end.mjd, 25)
+            eng_nights = eng_nights[eng_nights >= downtime_start.mjd]
+            down_starts = np.concatenate([down_starts, eng_nights])
+            down_ends = np.concatenate([down_ends, eng_nights + 0.99])
 
-        # Add random fault time.
-        # Generate downtimes during downtime_start to downtime_end
-        rng = np.random.default_rng(seed=random_seed)
+        if add_fault_downtime:
+            # Add random fault time.
+            # Generate downtimes during downtime_start to downtime_end
+            n_cycles = 3
+            night_start = evening_twi
+            night_end = morning_twi - early_dome_closure / 24.0
 
-        night_start = evening_twi
-        night_end = morning_twi - early_dome_closure / 24.0
+            # Seed the random numbers for each night with its date, so that
+            # a night has the same faults for any downtime_start or length.
+            # Night is the integer MJD of the day_obs (noon UTC start).
+            nights = np.floor(night_start - 0.5).astype(int)
+            rngs = [np.random.default_rng(seed=[random_seed, night]) for night in nights]
+            # Random values are in arrays of [night, cycle].
+            thresholds = np.array([rng.random(n_cycles) for rng in rngs])
+            # Reduced downtime to better match current (20260101)
+            # distribution
+            times_down = np.array([rng.gumbel(loc=0.3, scale=0.5, size=n_cycles) for rng in rngs])  # hours
+            start_fractions = np.array([rng.random(n_cycles) for rng in rngs])
 
-        # Add random periods of downtime within each night,
-        # Similar to the unscheduled downtime in Y1 of
-        # UnscheduledDowntimeMoreY1Data but more frequent + shorter
-        random_downtime = 0
-        nn = len(night_start)
-        for count in range(3):
-            # prob_down = rng.random(nn)
-            threshold = rng.random(nn)
-            x = np.arange(0, nn, 1)
-            y = (x.max() - x - 500) ** 2 / x.max() ** 2
-            y = np.where(y > 1, 1, y)
+            # The probability of downtime falls with time since survey_start
+            x = nights - np.floor(survey_start.mjd - 0.5)
+            y = np.maximum(FAULT_DECLINE_NIGHTS - x - 500, 0) ** 2 / FAULT_DECLINE_NIGHTS**2
             lower_limit = 0.1
-            prob_down = np.where(y < lower_limit, lower_limit, y)
-            # Reduced downtime to better match current (20260101) distribution
-            time_down = rng.gumbel(loc=0.3, scale=0.5, size=nn)  # hours
-            time_down = np.where(time_down < 0, 0, time_down)
-            # apply probability of having downtime or not -
-            # But always at least 2 minutes for each cycle of 'count'
-            time_down = np.where(prob_down >= threshold, time_down, 2 / 60 / 24)
-            avail_in_night = (night_end - night_start) * 24
-            time_down = np.where(time_down >= avail_in_night, avail_in_night, time_down)
-            time_down = np.where(time_down <= 0, 3 / 60 / 24, time_down)
-            d_starts = rng.uniform(low=night_start, high=night_end - time_down / 24)
-            d_ends = d_starts + time_down / 24.0
-            random_downtime += ((d_ends - d_starts) * 24).sum()
-            # night_hours = avail_in_night.sum()
-            # print(
-            #     "cycle",
-            #     count,
-            #     random_downtime,
-            #     night_hours,
-            #     random_downtime / night_hours,
-            # )
-            # combine previous expected downtime and random downtime
-            down_starts = np.concatenate([down_starts, d_starts])
-            down_ends = np.concatenate([down_ends, d_ends])
+            prob_down = np.clip(y, lower_limit, 1)
 
-        # Keep original unscheduled downtime (whole night's worth)
-        unscheduled_downtime = UnscheduledDowntimeData(start_time=survey_start, survey_length=3700)
-        # Count per-night.
-        for ds, de in zip(unscheduled_downtime.downtime["start"], unscheduled_downtime.downtime["end"]):
-            if ds > count_start and de < survey_end:
-                if de - ds >= TimeDelta(1, format="jd"):
-                    # Ensure these downtime start/end are on dayobs,
-                    # when the overall downtime was 1 night or more.
-                    dsm = np.floor(ds.mjd) + 0.5
-                    dem = np.floor(de.mjd) + 0.5
-                    d_starts = np.arange(dsm, dem - 1, 1)
-                    d_ends = np.arange(dsm + 1, dem, 1)
-                else:
-                    d_starts = np.array([ds.mjd])
-                    d_ends = np.array([de.mjd])
+            # Add random periods of downtime within each night,
+            # Similar to the unscheduled downtime in Y1 of
+            # UnscheduledDowntimeMoreY1Data but more frequent + shorter
+            random_downtime = 0
+            for count in range(n_cycles):
+                time_down = np.where(times_down[:, count] < 0, 0, times_down[:, count])
+                # apply probability of having downtime or not -
+                # But always at least 2 minutes for each cycle of 'count'
+                time_down = np.where(prob_down >= thresholds[:, count], time_down, 2 / 60)
+                avail_in_night = (night_end - night_start) * 24
+                time_down = np.where(time_down >= avail_in_night, avail_in_night, time_down)
+                time_down = np.where(time_down <= 0, 3 / 60, time_down)
+                latest_start = night_end - time_down / 24
+                d_starts = night_start + start_fractions[:, count] * (latest_start - night_start)
+                d_ends = d_starts + time_down / 24.0
+                random_downtime += ((d_ends - d_starts) * 24).sum()
+                # night_hours = avail_in_night.sum()
+                # print(
+                #     "cycle",
+                #     count,
+                #     random_downtime,
+                #     night_hours,
+                #     random_downtime / night_hours,
+                # )
+                # combine previous expected downtime and random downtime
                 down_starts = np.concatenate([down_starts, d_starts])
                 down_ends = np.concatenate([down_ends, d_ends])
+
+        if add_unscheduled_downtime:
+            # Keep original unscheduled downtime (whole night's worth)
+            unscheduled_downtime = UnscheduledDowntimeData(start_time=survey_start, survey_length=3700)
+            # Count per-night.
+            for ds, de in zip(unscheduled_downtime.downtime["start"], unscheduled_downtime.downtime["end"]):
+                # Nights before count_start are removed later.
+                if de > count_start and de < survey_end:
+                    if de - ds >= TimeDelta(1, format="jd"):
+                        # Ensure these downtime start/end are on dayobs,
+                        # when the overall downtime was 1 night or more.
+                        dsm = np.floor(ds.mjd) + 0.5
+                        dem = np.floor(de.mjd) + 0.5
+                        d_starts = np.arange(dsm, dem, 1)
+                        d_ends = d_starts + 1
+                    else:
+                        d_starts = np.array([ds.mjd])
+                        d_ends = np.array([de.mjd])
+                    down_starts = np.concatenate([down_starts, d_starts])
+                    down_ends = np.concatenate([down_ends, d_ends])
 
         # Now consolidate!
         # Sort and then remove overlaps

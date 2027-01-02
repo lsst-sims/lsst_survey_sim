@@ -152,11 +152,14 @@ from the start date and length of the simulation:
      - True
      - True
      - False
-     - tomorrow
+     - today
 
 * ``add_downtime`` adds simulated scheduled and unscheduled downtime. Even
   without it, the late start and early dome closure around twilight are
-  applied.
+  applied. To leave out one type of downtime, set its flag to False:
+  ``add_planned_downtime``, ``add_other_downtime``,
+  ``add_engineering_downtime``, ``add_unscheduled_downtime`` (long) or
+  ``add_fault_downtime`` (short); see :ref:`observatory_models`.
 * ``real_downtime`` uses the time the FBS was actually on sky (from the
   previous visits) as the uptime before the downtime start date, so
   simulations of past nights only observe when the real survey did.

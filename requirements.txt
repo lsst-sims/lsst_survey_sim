@@ -8,6 +8,7 @@ matplotlib-base
 numpy
 pandas
 psycopg2
+pyyaml
 rubin-nights >=0.19.1
 rubin-scheduler ==4.6.3
 rubin-sim >=2.8.0

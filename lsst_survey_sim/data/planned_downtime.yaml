@@ -1,0 +1,58 @@
+# Planned downtime, read by lsst_survey_sim.lsst_support.survey_times.
+#
+# Each period runs from noon UTC on `start` to noon UTC on `end`, both
+# day_obs values (YYYYMMDD), so `end` is the first night back on sky.
+# `reason` is a note for people and is not used in the simulation.
+#
+# To add a period, copy an entry and edit it. To leave one out, comment
+# it out. The order does not matter and periods can overlap.
+
+planned_downtime:
+
+  - start: 20260914
+    end: 20261005
+    reason: Year 1 shutdown (overlaps with storm)
+
+  - start: 20270816
+    end: 20270917
+    reason: Year 2 shutdown (ROSP-28)
+
+  - start: 20280628
+    end: 20280719
+    reason: Year 3 shutdown
+
+  - start: 20290612
+    end: 20290828
+    reason: Year 4 shutdown, 3 + 8 weeks
+
+  - start: 20300703
+    end: 20300724
+    reason: Year 5 shutdown
+
+  - start: 20310724
+    end: 20310814
+    reason: Year 6 shutdown
+
+  - start: 20320615
+    end: 20320706
+    reason: Year 7 shutdown
+
+  - start: 20330603
+    end: 20330819
+    reason: Year 8 shutdown, 3 + 8 weeks
+
+  - start: 20340720
+    end: 20340810
+    reason: Year 9 shutdown
+
+  - start: 20350612
+    end: 20350703
+    reason: Year 10 shutdown
+
+  - start: 20360629
+    end: 20360720
+    reason: Year 11 shutdown
+
+  - start: 20370718
+    end: 20370808
+    reason: Year 12 shutdown

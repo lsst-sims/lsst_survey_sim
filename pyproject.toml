@@ -30,6 +30,7 @@ dependencies = [
     "pandas",
     "psycopg2-binary",
     "pyarrow",
+    "pyyaml",
     "rubin-nights >= 0.19.1",
     "rubin-scheduler == 4.6.3",
     "rubin-sim >= 2.8.0",
@@ -67,6 +68,7 @@ version = { attr = "setuptools_scm.get_version" }
 where = [ "" ]
 
 [tool.setuptools.package-data]
+"lsst_survey_sim" = ["data/*.yaml"]
 "lsst_survey_sim.slew_scatter_fits" = ["data/*.json"]
 
 [tool.pytest.ini_options]

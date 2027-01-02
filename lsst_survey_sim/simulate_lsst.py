@@ -864,6 +864,11 @@ def setup_observatory(
     survey_start_mjd: float = SURVEY_START_MJD,
     tokenfile: str | None = None,
     site: str = "usdf",
+    add_planned_downtime: bool = True,
+    add_other_downtime: bool = True,
+    add_engineering_downtime: bool = True,
+    add_unscheduled_downtime: bool = True,
+    add_fault_downtime: bool = True,
 ) -> tuple[ModelObservatory, dict]:
     """Set up the model observatory.
 
@@ -875,7 +880,8 @@ def setup_observatory(
         The HEALpix nside value for the model observatory and scheduler.
     add_downtime
         If False, will not add any random downtime to the model observatory.
-        If True, then scheduled and unscheduled downtime will be added.
+        If True, then scheduled and unscheduled downtime will be added,
+        of the types selected by the ``add_*_downtime`` flags below.
         For prenight simulations, this should probably be False.
         For full simulations, this should be True.
     add_clouds
@@ -926,6 +932,19 @@ def setup_observatory(
     site
         Which EFD and S3 site to query and fetch the snapshot from.
         Typically "usdf" but could be "summit".
+    add_planned_downtime
+        Include the planned maintenance shutdowns.
+        This and the other flags for each type of downtime only apply
+        if add_downtime is True.
+    add_other_downtime
+        Include other known downtime, such as weather.
+    add_engineering_downtime
+        Include the regular engineering nights and part-nights.
+    add_unscheduled_downtime
+        Include the unplanned long (whole night) downtime from
+        `rubin_scheduler.site_models.UnscheduledDowntimeData`.
+    add_fault_downtime
+        Include the unplanned short faults within each night.
 
     Returns
     -------
@@ -957,6 +976,11 @@ def setup_observatory(
         real_downtime=real_downtime,
         visits=initial_opsim,
         survey_start_mjd=survey_start_mjd,
+        add_planned_downtime=add_planned_downtime,
+        add_other_downtime=add_other_downtime,
+        add_engineering_downtime=add_engineering_downtime,
+        add_unscheduled_downtime=add_unscheduled_downtime,
+        add_fault_downtime=add_fault_downtime,
     )
     survey_info["nside"] = nside
 
